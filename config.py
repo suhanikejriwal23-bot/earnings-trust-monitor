@@ -62,12 +62,24 @@ ON_CLOUD = Path(__file__).resolve().as_posix().startswith("/mount/src")
 PUBLIC_MODE = ON_CLOUD or _setting("ETM_PUBLIC") in _ON
 ALLOW_NSE = not PUBLIC_MODE
 ALLOW_YAHOO = _setting("ETM_YAHOO") in _ON if PUBLIC_MODE else _setting("ETM_YAHOO") not in _OFF
-DEPLOYMENT_BLOCKERS = [
-    "NSE: Terms of Use prohibit systematic or automated data collection. Shareholding, pledge, announcements and the filing reader "
-    "are off in public mode, so the Governance pillar (P5) of the Earnings Trust Score shows insufficient data there.",
-    "Yahoo Finance (yfinance): the library says the data is for personal use. Every statement and price in the app comes from it. "
-    "Permission for a public link is not resolved. Ask the faculty before sharing a public URL.",
+DATA_RULES = [
+    "NSE: its Terms of Use prohibit systematic or automated data collection, so it is always off on a server.",
+    "Yahoo Finance (yfinance): for personal use, so it is off on a server until the owner has permission. The app runs without it.",
 ]
+
+# Permitted sources that work without Yahoo (providers.py)
+FILINGS_DIR = Path(__file__).resolve().parent / "company_filings"     # <SYMBOL>.csv: figures from annual reports, each with document and page
+UPLOAD_MAX_MB = 2
+SEC_USER_AGENT = f"EarningsTrustMonitor/1.0 ({os.environ.get('ETM_SEC_CONTACT') or 'academic research app'})"
+SEC_TTL_HOURS, SEC_YEARS = 24, 5
+ECB_URL = "https://data-api.ecb.europa.eu/service/data/EXR/D.USD+INR.EUR.SP00.A?startPeriod=2018-01-01&format=csvdata"
+SEC_FILERS = {                             # NSE companies that file a US Form 20-F with XBRL; sector labels are ours
+    "INFY.NS": {"cik": 1067491, "name": "Infosys Limited", "sector": "Technology", "industry": "Information Technology Services"},
+    "WIPRO.NS": {"cik": 1123799, "name": "Wipro Limited", "sector": "Technology", "industry": "Information Technology Services"},
+    "DRREDDY.NS": {"cik": 1135951, "name": "Dr. Reddy's Laboratories Limited", "sector": "Healthcare",
+                   "industry": "Drug Manufacturers - Specialty & Generic"},
+    "HDFCBANK.NS": {"cik": 1144967, "name": "HDFC Bank Limited", "sector": "Financial Services", "industry": "Banks - Regional"},
+}
 
 # Sector methodology (Stage 7, sector_engine.py)
 SECTOR_REGISTRY = Path(__file__).resolve().parent / "references" / "financial_methodology" / "sector_metric_registry.json"
@@ -131,6 +143,7 @@ CACHE_DIR = DATA_DIR / "cache"        # last successful pull of every source (au
 EXPORT_DIR = DATA_DIR / "exports"
 BACKTEST_CSV = ROOT / "backtest_history.csv"
 BACKTEST_EVENT_DATE = "2019-07-30"    # CCD: founder missing 29-30 Jul 2019, stock fell ~20% on 30 Jul (NSE); end point for lead time
+BACKTEST_LISTED = "2015-11-02"        # Coffee Day listed on the exchanges; earlier years had no public investors
 BACKTEST_PASS_DROP = 15               # V2 pass rule (Design Spec 3): ETS down >= 15 pts FY16 -> FY18 (OURS)
 CACHE_TTL_HOURS = 6                   # st.cache_data ttl and disk freshness window
 PRICE_TTL_MIN = 15                    # live quote refresh (5-min bars from yfinance), separate from statements.

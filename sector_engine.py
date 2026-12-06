@@ -45,9 +45,10 @@ def resolve(ticker: str, info: dict, sc=None) -> dict:
         sid, how = C.SECTOR_OVERRIDES[ticker]
         return {"id": sid, "name": R[sid]["name"], "confidence": "analyst override", "how": how, "financial": R[sid]["is_financial"]}
     sector, ind = info.get("sector"), (info.get("industry") or "").replace("—", " - ")
+    who = info.get("classified_by", "Yahoo")
     sid = C.YAHOO_SECTOR_MAP.get(ind)
     if sid:
-        return {"id": sid, "name": R[sid]["name"], "confidence": "low (Yahoo industry only)", "how": f"Yahoo industry: {ind}",
+        return {"id": sid, "name": R[sid]["name"], "confidence": f"low ({who} industry only)", "how": f"{who} industry: {ind}",
                 "financial": R[sid]["is_financial"]}
     if sector == "Financial Services":
         return {"id": None, "name": "Other financial services", "confidence": "low (Yahoo industry only)",

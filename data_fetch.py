@@ -170,6 +170,8 @@ INFO_KEYS = ["longName", "sector", "industry", "currency", "financialCurrency", 
 
 
 def fetch_yfinance(ticker: str, refresh: bool = False) -> dict:
+    if not C.ALLOW_YAHOO:
+        return {}
     import yfinance as yf
 
     t = yf.Ticker(ticker)
@@ -452,6 +454,8 @@ def fetch_deflator(refresh: bool = False) -> dict:
 
 def fetch_price_history(ticker: str, refresh: bool = False) -> dict:
     """Price history only (used for the back-test company's FY-end prices)."""
+    if not C.ALLOW_YAHOO:
+        return {"status": "off", "payload": None}
     import yfinance as yf
     t = yf.Ticker(ticker)
     return _run(f"{ticker}__yf_history_max", ticker, "yfinance", f"Ticker('{ticker}').history(period='max')",
@@ -462,11 +466,14 @@ def fetch_price_history(ticker: str, refresh: bool = False) -> dict:
 # Universe
 # ---------------------------------------------------------------------------
 def fetch_company(ticker: str, refresh: bool = False, include_nse: bool = True) -> dict:
+    import providers as P
     pulls = fetch_yfinance(ticker, refresh)
-    if include_nse:
+    if not P.has_frames(pulls):                # Yahoo is off or failed: permitted sources (SEC EDGAR, stored filings)
+        pulls.update(P.filing_for(ticker, refresh))
+    if include_nse and pulls:
         pulls.update(fetch_nse(ticker, refresh))
         # Price fallback only if Yahoo history failed outright (a stale copy is still Yahoo data)
-        if pulls["yf_history"]["status"] == "failed" and C.ALLOW_NSE:
+        if (pulls.get("yf_history") or {}).get("status") == "failed" and C.ALLOW_NSE:
             pulls["nse_price_fallback"] = fetch_nse_prices(ticker, refresh=refresh)
     return pulls
 
@@ -492,7 +499,7 @@ def fetch_quote(ticker: str, refresh: bool = False) -> dict:
 
 
 def fetch_quotes(tickers, refresh: bool = False) -> dict:
-    return {tk: fetch_quote(tk, refresh) for tk in tickers}
+    return {tk: fetch_quote(tk, refresh) for tk in tickers} if C.ALLOW_YAHOO else {}
 
 
 def fetch_universe(tickers: list[str], refresh: bool = False, include_nse: bool = True) -> dict:
@@ -506,12 +513,15 @@ def fetch_universe(tickers: list[str], refresh: bool = False, include_nse: bool 
 
 def fetch_on_demand(ticker: str, refresh: bool = False, include_nse: bool = False) -> dict:
     """One company picked by the user. Checks the price history first: an unknown symbol costs one call, not ten."""
+    if not C.ALLOW_YAHOO:
+        return fetch_company(ticker, refresh, include_nse)
     import yfinance as yf
     p = _run(f"{ticker}__yf_history", ticker, "yfinance",
              f"Ticker('{ticker}').history(period='{C.PRICE_HISTORY_PERIOD}', auto_adjust=False)",
              lambda: yf.Ticker(ticker).history(period=C.PRICE_HISTORY_PERIOD, auto_adjust=False), refresh)
     if p["status"] == "failed":
-        return {"yf_history": p}
+        import providers as P
+        return {"yf_history": p, **P.filing_for(ticker, refresh)}
     return fetch_company(ticker, refresh, include_nse)
 
 

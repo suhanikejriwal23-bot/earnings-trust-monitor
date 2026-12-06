@@ -108,7 +108,7 @@ def check_environment() -> dict:
 
 def check_hosts() -> list[dict]:
     out = []
-    for h in [h for h in HOSTS if C.ALLOW_NSE or "nse" not in h]:
+    for h in [h for h in HOSTS if (C.ALLOW_NSE or "nse" not in h) and (C.ALLOW_YAHOO or "yahoo" not in h)]:
         t0 = time.time()
         try:
             r = requests.get(h + "/", timeout=12, headers={"User-Agent": "Mozilla/5.0"}, allow_redirects=True)
@@ -352,7 +352,7 @@ def run_diagnostics(tickers=None, include_nse=True, quick=False, progress=None) 
     rep["worldbank"] = check_worldbank()
     if not quick:
         rep["tickers"] = []
-        for tk in tickers:
+        for tk in tickers if C.ALLOW_YAHOO else []:
             say(f"yfinance {tk}")
             try:
                 rep["tickers"].append(check_ticker(tk))

@@ -629,7 +629,12 @@ def _benford_sample(sc: StdCompany, pulls: dict) -> None:
 # Public API
 # ---------------------------------------------------------------------------
 def standardise_company(ticker: str, pulls: dict) -> StdCompany:
+    frames = all((pulls.get(k) or {}).get("payload") is not None for k in ("yf_income_annual", "yf_balance_annual", "yf_cashflow_annual"))
+    filing = pulls.get("filing") or {}
+    if filing.get("payload") is not None and (filing.get("kind") == "upload" or not frames):
+        return _from_filing(ticker, pulls, filing)
     sc = StdCompany(ticker=ticker)
+    sc.raw["data_kind"] = "auto" if frames else "none"
     info = (pulls.get("yf_info") or {}).get("payload") or {}
     sc.name = info.get("longName") or ticker
     fc = info.get("financialCurrency")
@@ -650,6 +655,27 @@ def standardise_company(ticker: str, pulls: dict) -> StdCompany:
     q = _frame(pulls, "yf_income_quarterly")
     if not q.empty:
         sc.raw["quarterly_is"] = q
+    return sc
+
+
+def _from_filing(ticker: str, pulls: dict, filing: dict) -> StdCompany:
+    """Company built from a permitted source (providers.py) instead of Yahoo. Same schema, same engine."""
+    df, kind = filing["payload"], filing.get("kind", "filed")
+    label = {"auto": "SEC EDGAR", "filed": "Annual report", "upload": "Upload"}[kind]
+    sc = from_long(df, df["company"].iloc[0], label, pulls.get("yf_history"), code="U" if kind == "upload" else "F")
+    sc.ticker = ticker
+    meta = C.SEC_FILERS.get(ticker, {})
+    sc.raw.update(data_kind=kind, info={**((pulls.get("yf_info") or {}).get("payload") or {}), "longName": sc.name})
+    if meta:
+        sc.raw["info"].update(sector=meta["sector"], industry=meta["industry"], classified_by="SEC filing")
+    sc.pulls_meta = {k: {x: p.get(x) for x in ("source", "endpoint", "status", "fetched_at", "stale_since", "error")} for k, p in pulls.items()}
+    stds = sorted(set(df["accounting_standard"]))
+    fx = df["note"].str.contains("ECB reference rates").any()
+    if kind == "auto":
+        sc.currency_note = (f"Accounts filed with the US SEC under {', '.join(stds)}"
+                            + (", in US dollars, translated with ECB reference rates (year average for income and cash flow, closing for the balance sheet)"
+                               if fx else "") + ". They can differ from the Ind AS accounts.")
+    sc.notes.append(f"Statements: {filing['source']}, {filing['endpoint']}, {filing['fetched_at']}.")
     return sc
 
 
@@ -689,7 +715,14 @@ def load_backtest(path=None, price_pull: dict | None = None) -> StdCompany | Non
     df = df[df["value"].str.strip() != ""]
     if df.empty:
         return None
-    sc = StdCompany(ticker=df["ticker"].iloc[0], name=df["company"].iloc[0] + " (BACK-TEST, stored file)")
+    sc = from_long(df, df["company"].iloc[0] + " (BACK-TEST, stored file)", "backtest_history.csv", price_pull)
+    sc.notes.append("Back-test company: statements from stored file backtest_history.csv, each cell page-referenced.")
+    return sc
+
+
+def from_long(df: pd.DataFrame, name: str, label: str, price_pull: dict | None = None, code: str = "Y") -> StdCompany:
+    """StdCompany from a long table, one sourced figure per row (back-test file, stored filings, SEC EDGAR, uploads)."""
+    sc = StdCompany(ticker=df["ticker"].iloc[0], name=name)
     fys = sorted(df["fiscal_year"].unique(), key=lambda s: int(s[2:]), reverse=True)
     sc.values = pd.DataFrame(index=FIELDS, columns=fys, dtype=float)
     promoter, pledge, gov, other = [], [], {}, {}
@@ -697,11 +730,11 @@ def load_backtest(path=None, price_pull: dict | None = None) -> StdCompany | Non
         fy, fld, raw = r["fiscal_year"], r["field"].strip(), r["value"].strip()
         end = pd.Timestamp(r["period_end"]) if r["period_end"] else pd.Timestamp(f"20{fy[2:]}-03-31")
         sc.fy_end[fy] = end
-        src = f"backtest_history.csv: {r['source_document']} p.{r['page']} ({r['basis']}, {r['accounting_standard']})"
+        src = f"{label}: {r['source_document']} p.{r['page']} ({r['basis']}, {r['accounting_standard']})"
         if fld in FIELDS:
             sc.values.at[fld, fy] = _num(raw)
             sc.prov[(fld, fy)] = src
-            sc.code[(fld, fy)] = "Y"
+            sc.code[(fld, fy)] = code
         elif fld == "price_fy_end":
             sc.market.setdefault("price_fy_end", {})[fy] = _num(raw)
             sc.market.setdefault("price_fy_end_date", {})[fy] = f"{end.date()} ({src})"
@@ -733,7 +766,6 @@ def load_backtest(path=None, price_pull: dict | None = None) -> StdCompany | Non
     sc.nse = {"promoter": pd.DataFrame(promoter or None, columns=["date", "promoter_pct"]),
               "pledge": pd.DataFrame(pledge or None, columns=["date", "pledge_pct_of_promoter", "how"]),
               "announcements": [], "manual_gov": gov, "manual_other": other, "fields_used": {}, "notes": []}
-    sc.notes.append("Back-test company: statements from stored file backtest_history.csv, each cell page-referenced.")
     return sc
 
 
@@ -741,7 +773,7 @@ def coverage_report(sc: StdCompany, fields: list[str] | None = None) -> str:
     """Y = direct label, D = derived, A = assumed (spec 7a), . = missing."""
     fields = fields or FIELDS
     yrs = sc.years
-    lines = [f"COVERAGE  {sc.ticker}  ({sc.name})   Y direct  D derived  A assumed  . missing",
+    lines = [f"COVERAGE  {sc.ticker}  ({sc.name})   Y direct  F filing  U upload  D derived  A assumed  . missing",
              f"{'field':<20}{'Ind AS line':<40}" + "".join(f"{y:>6}" for y in yrs)]
     for f in fields:
         marks = [sc.code.get((f, y), ".") for y in yrs]

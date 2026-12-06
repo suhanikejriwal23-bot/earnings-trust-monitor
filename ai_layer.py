@@ -257,7 +257,8 @@ def build_pack(sc, an, analyses, anomalies, universe=None, std=None) -> dict:
                            "ets_add": C.ETS_ADD, "ets_hold": C.ETS_HOLD, "cash_verified_pe_limit_vs_peers": C.CVPE_PREMIUM_LIMIT},
         "data_freshness": fresh,
         "market": {"price_rs": _r(sc.market.get("price_live")), "price_set_at": sc.market.get("price_time") or sc.market.get("price_live_date"),
-                   "market_cap_rs_cr": _r(sc.market.get("mcap_live")), "note": "delayed quote from Yahoo, not real time"},
+                   "market_cap_rs_cr": _r(sc.market.get("mcap_live")), "note": "entered by the visitor" if sc.market.get("price_manual") else "delayed quote, not real time"},
+        "statements_source": {"kind": sc.raw.get("data_kind", "auto"), "latest_year_end": str(sc.fy_end.get(fy, ""))[:10]},
     }
     import universe as U
     checks = U.data_checks(sc, an)

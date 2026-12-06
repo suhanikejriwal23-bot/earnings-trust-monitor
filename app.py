@@ -18,6 +18,7 @@ import io
 import json
 import math
 from datetime import timedelta
+from urllib.parse import quote
 
 import numpy as np
 import pandas as pd
@@ -29,6 +30,7 @@ import alerts as A
 import cases as CS
 import config as C
 import data_fetch as D
+import providers as P
 import scores as SC
 import standardise as S
 import sector_engine as SE
@@ -134,6 +136,10 @@ def base_layout(fig, h=260, **kw):
     return fig
 
 
+def crore(x, lead=""):
+    return f"{lead}₹{x:,.0f} cr" if x else "-"
+
+
 def fmt(r):
     return AI.display(r) if r is not None and r.value is not None else (r.status if r is not None else "-")
 
@@ -155,7 +161,7 @@ def load_universe(tickers, nse_for, refresh=False):
     ss = st.session_state
     aged = ss.get("universe_at") is None or D.now_ist() - ss["universe_at"] > timedelta(hours=C.CACHE_TTL_HOURS)
     if refresh or aged or ss.get("universe_key") != key:
-        with st.spinner(f"Fetching live data for {', '.join(t.split('.')[0] for t in tickers)}..."):
+        with st.spinner(f"Loading data for {', '.join(t.split('.')[0] for t in tickers)}..."):
             if U.is_case_study(tickers[0]):
                 if refresh:
                     try:
@@ -167,6 +173,13 @@ def load_universe(tickers, nse_for, refresh=False):
                 ss["universe"] = D.fetch_selection(tickers, nse_for, refresh)
         ss["universe_key"], ss["universe_at"] = key, D.now_ist()
         ss.pop("pipe_key", None)
+    own = ss.get("uploads", {})
+    if any(t in own for t in tickers):           # this visitor's files, never written to the shared cache
+        uni_ = {**ss["universe"], "companies": dict(ss["universe"]["companies"])}
+        for t in tickers:
+            if t in own:
+                uni_["companies"][t] = {**uni_["companies"].get(t, {}), "filing": own[t]}
+        return uni_
     return ss["universe"]
 
 
@@ -187,9 +200,12 @@ def load_quotes(tickers, refresh=False):
 
 
 def pipeline(uni, quotes):
-    key = (st.session_state.get("universe_key"), uni["run_at"], quote_sig(quotes))
+    key = (st.session_state.get("universe_key"), uni["run_at"], quote_sig(quotes), st.session_state.get("own_data_n", 0))
     if st.session_state.get("pipe_key") != key:
         std = S.standardise_universe(uni)
+        for t_, (px_, when_) in st.session_state.get("own_prices", {}).items():
+            if t_ in std:
+                P.apply_price(std[t_], px_, when_)
         for t_, sc_ in std.items():
             S.apply_quote(sc_, quotes.get(t_))   # 15-min live price over the 6-h statement snapshot
         U.apply_scopes(std, CASE_VIEW)           # which models may be used for each company
@@ -214,7 +230,8 @@ def pipeline(uni, quotes):
 # Navigation, search and data for the selection
 # ===========================================================================
 f_ = lambda x, d=0: "-" if x is None else f"{x:.{d}f}"  # noqa: E731
-NAV = [("Markets", [("Overview", "space_dashboard"), ("Company explorer", "travel_explore"), ("Market data", "show_chart")]),
+NAV = [("Markets", [("Overview", "space_dashboard"), ("Company explorer", "travel_explore"), ("Market data", "show_chart"),
+                     ("Data sources", "database")]),
        ("Analysis", [("Financial analysis", "bar_chart"), ("Forensic analysis", "policy"), ("Peer comparison", "groups"),
                      ("Scenario analysis", "tune")]),
        ("Research", [("Historical backtesting", "history"), ("AI analyst", "forum"), ("Export centre", "download"),
@@ -235,26 +252,26 @@ with st.sidebar:
             st.button(lab_n, icon=f":material/{ic_}:", key=f"nav_{lab_n}", width="stretch", on_click=go_to, args=(lab_n,),
                       type="primary" if lab_n == page else "secondary")
 
-if not C.ALLOW_YAHOO:
-    st.title("Deployment blocked")
-    st.error("Yahoo Finance is switched off because permission to show its data on a server is not confirmed. "
-             "The app has no other free source of statements, so it stops here.")
-    st.markdown("**Owner:** read DEPLOYMENT.md. Once you have permission and the app is private, add `ETM_YAHOO = \"1\"` to the "
-                "app's secrets and reboot it. NSE sources stay off on a server.")
-    st.stop()
-
 # ---------------- Top bar: global search ----------------
 if st.session_state.get("open_company"):                 # a row picked in the Company explorer
     st.session_state["company"] = st.session_state.pop("open_company")
 master = U.fetch_master()
 NAMES = U.names_from(master)
+for t_, m_ in C.SEC_FILERS.items():
+    NAMES.setdefault(t_, f"{m_['name']} ({U.symbol_of(t_)})")
+HAVE = P.available(st.session_state.get("uploads", {}))       # companies with statements that do not need Yahoo
+HAVE_TXT = {}
+if not C.ALLOW_YAHOO:
+    NAMES = {**{t_: NAMES.get(t_, U.symbol_of(t_)) for t_ in U.CASE_STUDY if t_ in HAVE},
+             **{t_: NAMES.get(t_, U.symbol_of(t_)) for t_ in HAVE}, **NAMES}
+    HAVE_TXT = {t_: "  - statements available" for t_ in HAVE if not U.is_case_study(t_)}
 nm = lambda t: NAMES.get(t, U.symbol_of(t))  # noqa: E731
 with st.container(key="topbar"):
     b1, b2, b3 = st.columns([5, 1.6, 1.4], vertical_alignment="bottom")
 with b1:
     # The case study comes first; every other NSE company follows. Type to search.
     picked = st.selectbox(f"Search {len(NAMES):,} NSE companies by name or symbol", list(NAMES), index=0, key="company",
-                          format_func=lambda t: nm(t) + ("  - case study" if U.is_case_study(t) else ""),
+                          format_func=lambda t: nm(t) + ("  - case study" if U.is_case_study(t) else "") + HAVE_TXT.get(t, ""),
                           accept_new_options=not master["payload"])   # free typing only if the list failed to load
 settings = b2.popover("Year and peers", icon=":material/settings:", width="stretch")
 refresh = b3.button("Refresh data", icon=":material/refresh:", type="primary", width="stretch",
@@ -275,8 +292,8 @@ else:
     nse_for = [tk] if nse_on else []
     with st.spinner(f"Fetching {nm(tk)}..."):
         first = D.fetch_on_demand(tk, include_nse=nse_on)
-    info_ = (first.get("yf_info") or {}).get("payload") or {}
-    auto, peer_how = U.suggest_peers(tk, info_, set(NAMES)) if "yf_info" in first else ([], "no data")
+    info_ = (first.get("yf_info") or {}).get("payload") or C.SEC_FILERS.get(tk, {})
+    auto, peer_how = U.suggest_peers(tk, info_, set(NAMES)) if info_ else ([], "no data")
     with settings:
         peers_ = st.multiselect("Peers", [t for t in NAMES if t != tk] + [t for t in auto if t not in NAMES], default=auto,
                                 format_func=nm, max_selections=C.PEER_MAX, key=f"peers_{tk}",
@@ -312,6 +329,9 @@ with st.sidebar:
                         f"{ {'live': 'just fetched', 'cached': 'recent', 'stale': 'stale'}.get(r_.get('status'), '') }"
                         f"<br>Delayed, not real time. Price set {p_.get('price_time_txt')}; fetched {(r_.get('fetched_at') or '')[11:16]}. "
                         f"Checked every {C.PRICE_TTL_MIN} min, statements every {C.CACHE_TTL_HOURS} h.</div>", unsafe_allow_html=True)
+        elif not C.ALLOW_YAHOO:
+            st.markdown("<div class='side-card'><b>No automatic price feed</b><br>Valuation needs a price: enter one under Data sources. "
+                        "A delayed chart is under Market data.</div>", unsafe_allow_html=True)
         else:
             st.markdown(f"<div class='side-card'><b>Live quote failed.</b> {r_.get('error') or ''} Valuation uses the 6-hour snapshot price.</div>",
                         unsafe_allow_html=True)
@@ -320,24 +340,26 @@ with st.sidebar:
 
     rows = []
     for k, m in sc.pulls_meta.items():
-        rows.append({"source": k.replace("yf_", "yfinance ").replace("nse_", "NSE ").replace("_", " "),
+        rows.append({"source": m.get("source") if k == "filing" else k.replace("yf_", "yfinance ").replace("nse_", "NSE ").replace("_", " "),
                      "status": m.get("status"), "time": (m.get("fetched_at") or "-").replace(" IST", "")})
     dp = uni.get("deflator") or {}
     rows.append({"source": "World Bank deflator", "status": dp.get("status"), "time": (dp.get("fetched_at") or "-").replace(" IST", "")})
     stat_col = {"live": K["green"], "cached": K["green"], "stale": K["amber"], "failed": K["red"]}
     cnt = pd.Series([r_["status"] for r_ in rows]).value_counts().to_dict()
     ok_n = cnt.get("live", 0) + cnt.get("cached", 0)
-    newest = max((r_["time"] for r_ in rows if r_["time"] != "-"), default="-")
-    st.markdown(f"<div class='side-card'><b>{ok_n} of {len(rows)} sources fresh</b>"
-                + (f", {cnt['stale']} stale" if cnt.get("stale") else "") + (f", {cnt['failed']} failed" if cnt.get("failed") else "")
-                + f"<br>Real data only. Latest pull {newest}."
-                + ("<br>Public mode: NSE sources off." if C.PUBLIC_MODE else "") + "</div>"
+    KIND = sc.raw.get("data_kind", "none") if years else "none"
+    kind_meta = sc.pulls_meta.get("filing", {})
+    newest = max((r_["time"] for r_ in rows if r_["time"][:2] == "20"), default="-")
+    st.markdown((f"<div class='side-card'><b>{ok_n} of {len(rows)} sources fresh</b>"
+                 + (f", {cnt['stale']} stale" if cnt.get("stale") else "") + (f", {cnt['failed']} failed" if cnt.get("failed") else "")
+                 + f"<br>Real data only. Latest pull {newest}." if KIND == "auto" and C.ALLOW_YAHOO else
+                 f"<div class='side-card'><b>{P.KINDS[KIND]}</b><br>"
+                 + {"auto": "From US SEC filings, checked daily.", "filed": f"From annual reports, {kind_meta.get('fetched_at')}. Not live.",
+                    "upload": "Your file. Kept for this session only.", "none": "No permitted statements for this company yet."}[KIND])
+                + "</div>"
                 f"<div class='user'><div class='av'>{''.join(w[0] for w in C.PROFILE_NAME.split())}</div><div>"
                 f"<div style='font-size:13px;color:#fff;font-weight:500'>{C.PROFILE_NAME}</div>"
                 f"<div class='small'>{C.PROFILE_ROLE}</div></div></div>", unsafe_allow_html=True)
-
-if C.PUBLIC_MODE:
-    st.warning("Public mode: NSE sources are off and permission for Yahoo data is unresolved. See Methodology.")
 
 # Freshness banner: never silent
 warn = D.stale_warnings(uni)
@@ -351,13 +373,324 @@ if warn:
         st.error("**Some sources returned nothing.** " + " · ".join(w.replace("FAILED ", "") for w in fails[:6])
                  + (f" (+{len(fails) - 6} more)" if len(fails) > 6 else ""))
 
+# ===========================================================================
+# Pages that work even when the selected company has no accounts
+# ===========================================================================
+def open_company(t_):
+    st.session_state["open_company"] = t_
+
+
+def delayed_chart(t_):
+    """TradingView's free embeddable widget. It loads in the visitor's browser and shows delayed BSE prices, with TradingView's credit."""
+    sym = U.symbol_of(t_)
+    cfg = json.dumps({"symbols": [[sym, f"BSE:{sym}|12M"]], "chartOnly": False, "width": "100%", "height": 370, "locale": "en", "colorTheme": "light",
+                      "autosize": False, "chartType": "area", "lineColor": K["claret"], "topColor": "rgba(10,143,102,.15)",
+                      "bottomColor": "rgba(10,143,102,0)"})
+    # TradingView's own page in a sandboxed cross-origin frame: no third-party script runs inside this app
+    st.iframe("https://s.tradingview.com/embed-widget/symbol-overview/?locale=en#" + quote(cfg), height=380)
+    st.markdown(f"<a class='small' href='https://www.tradingview.com/symbols/BSE-{sym}/' rel='noopener nofollow' target='_blank'>"
+                f"{sym} chart by TradingView</a>", unsafe_allow_html=True)
+    st.caption("Delayed BSE price, shown by TradingView's free widget. For viewing only: the app's calculations do not use it. "
+               "Some smaller companies are not on it.")
+
+
+def upload_box():
+    if msg := st.session_state.pop("own_msg", None):
+        st.success(msg)
+    st.caption(f"For **{nm(tk)}**. Fill the template from the annual report (consolidated, ₹ crore). Blank cells stay missing. "
+               "Your file is used in this browser session only and is not saved.")
+    u1, u2 = st.columns([1, 2], gap="medium")
+    u1.download_button("Download the template (CSV)", P.template(), file_name="statements_template.csv", mime="text/csv", width="stretch",
+                       icon=":material/download:")
+    up = u2.file_uploader("Filled template, CSV or Excel", type=["csv", "xlsx"], key=f"up_{tk}", max_upload_size=C.UPLOAD_MAX_MB)
+    if up is not None and st.session_state.get("up_done") != (tk, up.file_id):
+        df_, errs, warns = P.parse_upload(up.getvalue(), up.name, tk, nm(tk).rsplit(" (", 1)[0])
+        for w_ in warns:
+            st.warning(w_)
+        for e_ in errs:
+            st.error(e_)
+        if df_ is not None and st.button("Use these figures", type="primary", key="up_use"):
+            st.session_state.setdefault("uploads", {})[tk] = P.upload_record(tk, df_, up.name)
+            st.session_state["own_data_n"] = st.session_state.get("own_data_n", 0) + 1
+            st.session_state["up_done"] = (tk, up.file_id)
+            st.session_state["own_msg"] = f"Loaded {len(df_)} figures for {nm(tk)}. Every page now uses them."
+            st.rerun()
+        if df_ is not None:
+            show_df(df_.pivot_table(index="field", columns="fiscal_year", values="value", aggfunc="first").reset_index())
+    if tk in st.session_state.get("uploads", {}) and st.button("Remove my file", key="up_del"):
+        st.session_state["uploads"].pop(tk)
+        st.session_state["own_data_n"] = st.session_state.get("own_data_n", 0) + 1
+        st.rerun()
+
+
+def page_sources():
+    st.markdown("### Data sources")
+    st.caption("Where each kind of data comes from, and whether it updates by itself.")
+    stored = [t_ for t_, k_ in HAVE.items() if k_ == "filed"]
+    show_df(pd.DataFrame([
+        {"source": "Yahoo Finance", "gives": "Statements and delayed prices, any NSE company", "type": P.KINDS["auto"],
+         "here": "On" if C.ALLOW_YAHOO else "Off: personal-use data, permission needed"},
+        {"source": "US SEC EDGAR", "gives": "Statements: " + ", ".join(U.symbol_of(t_) for t_ in C.SEC_FILERS), "type": P.KINDS["auto"],
+         "here": "On (backup)" if C.ALLOW_YAHOO else "On, checked daily"},
+        {"source": "Company annual reports", "gives": "Statements: " + (", ".join(U.symbol_of(t_) for t_ in stored) or "none yet")
+         + "; Coffee Day FY14 to FY19 (back-test)", "type": P.KINDS["filed"], "here": "On, with document and page"},
+        {"source": "Your file", "gives": "Statements for any company you choose", "type": P.KINDS["upload"], "here": "On, this session only"},
+        {"source": "TradingView widget", "gives": "Delayed price chart, for viewing only", "type": P.KINDS["auto"], "here": "On, under Market data"},
+        {"source": "NSE filings", "gives": "Shareholding, pledge, announcements", "type": P.KINDS["auto"],
+         "here": "On" if C.ALLOW_NSE else "Off: NSE does not allow automated collection"},
+        {"source": "World Bank", "gives": "India GDP deflator (Ohlson score)", "type": P.KINDS["auto"], "here": "On"},
+    ]))
+    st.markdown("##### Add a company's statements")
+    upload_box()
+    st.markdown("##### Add share prices")
+    st.caption("P/E, Cash-Verified P/E and the Add test need a price. Read it from any source you may use and give its date. "
+               "It is never treated as live" + ("; a company with an automatic price ignores it." if C.ALLOW_YAHOO else "."))
+    own = st.session_state.setdefault("own_prices", {})
+    base_ = pd.DataFrame([{"ticker": t_, "company": nm(t_), "price": own.get(t_, (None, None))[0],
+                           "date": pd.Timestamp(own.get(t_, (None, D.now_ist().date()))[1])} for t_ in TICKERS])
+    base_["price"] = base_["price"].astype(float)
+    with st.form("own_price_form", border=False):
+        ed = st.data_editor(base_, hide_index=True, width="stretch", disabled=["ticker", "company"], key=f"px_ed_{tk}", column_config={
+            "ticker": None, "price": st.column_config.NumberColumn("price, ₹", min_value=0.01, max_value=1e7, format="%.2f"),
+            "date": st.column_config.DateColumn("price date", max_value=D.now_ist().date())})
+        if st.form_submit_button("Use these prices"):
+            st.session_state["own_prices"] = {**own, **{r_.ticker: (float(r_.price), pd.Timestamp(r_.date).date()) for r_ in ed.itertuples()
+                                                        if pd.notna(r_.price) and r_.price > 0 and pd.notna(r_.date)}}
+            for r_ in ed.itertuples():
+                if pd.isna(r_.price):
+                    st.session_state["own_prices"].pop(r_.ticker, None)
+            st.session_state["own_data_n"] = st.session_state.get("own_data_n", 0) + 1
+            st.rerun()
+    st.markdown("##### Stored figures")
+    for t_ in stored:
+        st.download_button(f"{nm(t_)}: figures with page references (CSV)", (C.FILINGS_DIR / f"{U.symbol_of(t_)}.csv").read_bytes(),
+                           file_name=f"{U.symbol_of(t_)}_filings.csv", mime="text/csv", key=f"dl_{t_}")
+    st.download_button("Coffee Day FY14 to FY19 (CSV)", C.BACKTEST_CSV.read_bytes(), file_name="backtest_history.csv", mime="text/csv")
+
+
+def page_explorer():
+    st.markdown("### Company explorer")
+    st.caption(f"{len(NAMES):,} NSE main-board companies. Names and symbols only: financial data is fetched when you open a company.")
+    flt = st.text_input("Filter by name, symbol or ISIN", key="explore_q")
+    tbl_m = pd.DataFrame(master.get("payload") or [])
+    if len(tbl_m):
+        if flt:
+            tbl_m = tbl_m[tbl_m[["symbol", "name", "legal_name", "isin"]].apply(
+                lambda c_: c_.str.contains(flt, case=False, regex=False, na=False)).any(axis=1)]
+        tbl_m = tbl_m.reset_index(drop=True)
+        ev_ = st.dataframe(tbl_m[["symbol", "name", "isin", "series"]], hide_index=True, width="stretch", height=460,
+                           on_select="rerun", selection_mode="single-row", key=f"explore_{flt}")
+        sel_ = ev_.selection.rows if ev_ else []
+        st.caption(f"{len(tbl_m):,} shown. Tick a row, then open it.")
+        if sel_ and st.button(f"Open {tbl_m.loc[sel_[0], 'name']}", type="primary", icon=":material/open_in_new:"):
+            st.session_state["open_company"] = tbl_m.loc[sel_[0], "symbol"] + ".NS"
+            st.session_state["page"] = "Overview"
+            st.rerun()
+
+
+def page_backtest():
+    st.markdown("### Back-test: Coffee Day Enterprises (stored history)")
+    note("Source: <b>backtest_history.csv</b>, a stored file. Each figure carries an "
+         "annual-report page reference. "
+         + ("FY-end prices come live from yfinance history." if C.ALLOW_YAHOO else
+            "Year-end prices are not available on this server, so Altman Z and other price-based tests are missing here."))
+    if ban is None or "latest" not in (ban or {}):
+        filled = 0
+        try:
+            raw = pd.read_csv(C.BACKTEST_CSV, dtype=str).fillna("")
+            filled = int((raw["value"].str.strip() != "").sum())
+            total = len(raw)
+        except Exception:  # noqa: BLE001
+            total = 0
+        st.warning(f"The template is not filled yet ({filled} of {total} figures). See README section 7.")
+    else:
+        ys = sorted(ban["ets_by_year"], key=lambda s: int(s[2:]))
+        e_ = [ban["ets_by_year"][y]["ets"] for y in ys]
+        f5 = go.Figure()
+        for lo, hi, col in ((0, 50, K["t_red"]), (50, 70, K["t_amber"]), (70, 100, K["t_green"])):
+            f5.add_hrect(y0=lo, y1=hi, fillcolor=col, opacity=0.55, line_width=0, layer="below")
+        f5.add_trace(go.Scatter(x=ys, y=e_, mode="lines+markers+text", text=[f_(v) for v in e_], textposition="top center",
+                                line=dict(color=K["claret"], width=2), marker=dict(size=9), showlegend=False,
+                                hovertemplate="%{x}: ETS %{y:.0f}<extra></extra>"))
+        f5.add_shape(type="line", x0=ys[-1], x1=ys[-1], y0=0, y1=100, line=dict(color=K["ink"], dash="dot"))
+        f5.add_annotation(x=ys[-1], y=97, text="last FY before Jul 2019 collapse", showarrow=False, xanchor="right",
+                          font=dict(size=11, color=K["muted"]))
+        f5 = base_layout(f5, h=320, title=dict(text="Earnings Trust Score by year", font=dict(size=13)))
+        f5.update_yaxes(range=[0, 100])
+        show_fig(f5, key="bt")
+        rows, kos = [], {}
+        for y in ys:
+            ks = SC.knockouts(bt, {**ban, "fy": y, "latest": ban["years"][y]})
+            kos[y] = [k["id"] for k in ks]
+            e = ban["ets_by_year"][y]
+            rows.append({"FY": y, "ETS": "-" if e["ets"] is None else f"{e['ets']:.0f}", "coverage": f"{e['coverage']:.0%}",
+                         **{p: ("-" if d["score"] is None else f"{d['score']:.0f}") for p, d in e["pillars"].items()},
+                         "knock-outs": ", ".join(kos[y]) or "none"})
+        # V2 verdict + lead time (computed, not typed)
+        ets_ = {y: ban["ets_by_year"][y]["ets"] for y in ys}
+        flagged = {y: bool(kos[y]) or (ets_[y] is not None and ets_[y] < C.ETS_HOLD) for y in ys}
+        e16, e18 = ets_.get("FY16"), ets_.get("FY18")
+        drop_ok = e16 is not None and e18 is not None and e16 - e18 >= C.BACKTEST_PASS_DROP
+        v2 = ("FY18" in flagged) and (flagged["FY18"] or drop_ok)
+        listed = [y for y in ys if pd.Timestamp(bt.fy_end[y]) >= pd.Timestamp(C.BACKTEST_LISTED)]       # listed years
+        first = next((y for y in listed if flagged[y]), None)
+        event = pd.Timestamp(C.BACKTEST_EVENT_DATE)
+        if first:
+            avail = pd.Timestamp(bt.fy_end[first]) + pd.Timedelta(days=C.RESULTS_LAG_DAYS)
+            lead = (event - avail).days / 30.44
+            lead_txt = (f"First flag on data a listed investor could see: <b>{first}</b> "
+                        f"({', '.join(kos[first]) or 'ETS < ' + str(C.ETS_HOLD)}), usable from about {avail:%d %b %Y} "
+                        f"(year-end + {C.RESULTS_LAG_DAYS} days), <b>{lead:.0f} months</b> before the {event:%b %Y} collapse.")
+        else:
+            lead_txt = "No listed year was flagged before the collapse."
+        tone = K["green"] if v2 else K["red"]
+        st.markdown(f"<div style='border-left:4px solid {tone};padding:6px 12px;background:{K['card']};margin:6px 0'>"
+                    f"<b>V2 back-test: {'PASS' if v2 else 'FAIL'}.</b> FY18: ETS {f_(e18)}, knock-outs "
+                    f"{', '.join(kos.get('FY18', [])) or 'none'}; ETS change FY16 to FY18 {f_(None if e16 is None or e18 is None else e18 - e16)} pts. "
+                    f"{lead_txt}</div>", unsafe_allow_html=True)
+        show_df(pd.DataFrame(rows))
+        st.caption(f"Pass test (Design Spec 3): FY18 data gives ETS < {C.ETS_HOLD} or a knock-out, or ETS falls "
+                   f"{C.BACKTEST_PASS_DROP}+ points FY16 -> FY18. FY14-FY16 are IGAAP and FY17 onward Ind AS: a known break. "
+                   "FY14-FY15 are pre-listing (IPO Nov 2015): no price, so no market-based tests.")
+        # what drove the flags (computed metric values, per year)
+        drv = [("altman_z", "Altman Z"), ("ohlson_p", "Ohlson P"), ("pledge_pct", "Pledge % of promoter"),
+               ("cce", "CFO / EBITDA"), ("sloan", "Sloan ratio"), ("m_score", "Beneish M"), ("c_score", "Montier C"),
+               ("f_score", "Piotroski F"), ("gov_events", "Audit / governance level")]
+        other_ = (bt.nse.get("manual_other") or {})
+        fx = lambda v: f"{v:.2f}" if abs(v) < 10 else f"{v:.1f}"  # noqa: E731
+        drows = []
+        for mid, lab in drv:
+            row = {"metric": lab}
+            for y in ys:
+                r_ = ban["years"][y].get(mid)
+                row[y] = "-" if r_ is None or r_.value is None or pd.isna(r_.value) else fx(r_.value)
+            drows.append(row)
+        row = {"metric": "RPT advances / revenue (S7-8, manual)"}
+        for y in ys:
+            a_, rv = (other_.get(y, {}).get("rpt_advances") or {}).get("value"), bt.v("revenue", y)
+            row[y] = "-" if a_ is None or pd.isna(a_) or pd.isna(rv) or not rv else f"{100 * a_ / rv:.1f}%"
+        drows.append(row)
+        st.markdown("**What the tool saw, year by year**")
+        show_df(pd.DataFrame(drows))
+        st.caption("Reading: accrual tests (Sloan, CFO/EBITDA, Beneish M) stayed clean because the cash left through "
+                   "related-party loans, not through booked profit. The flags came from distress (Altman Z with Ohlson P, K2), "
+                   "rising promoter pledge and related-party advances. Pointers for diligence, not proof of fraud.")
+        other = (bt.nse.get("manual_other") or {})
+        if other:
+            st.markdown("**Manual exhibits (not scored)**")
+            show_df(pd.DataFrame([{"FY": y, "item": k, "value": d["value"], "source": d["source"]}
+                                  for y, dd in other.items() for k, d in dd.items()]))
+
+
+def page_methodology():
+    st.markdown("### Who, what problem, what decision")
+    st.markdown(f"**User:** {C.STAKEHOLDER}.  \n**Problem:** EMS stocks are priced on reported earnings growth; the fund's "
+                "screens do not test whether earnings are backed by cash or whether disclosures are reliable.  \n"
+                "**Decision:** Add / Hold at half weight / Exit, re-run after each result and shareholding filing.")
+    if sc.scope and "latest" in an:
+        st.markdown(f"### What applies to {sc.name}")
+        st.caption(f"{sc.scope['family_label']}: {sc.scope['why']}. {sc.scope['unrated']}.")
+        show_df(U.scope_table(sc.scope, an["latest"]))
+    st.markdown("### Earnings Trust Score (EMS case study)")
+    show_df(pd.DataFrame([{"pillar": p, "name": C.PILLAR_NAMES[p], "weight": w,
+                           "metrics (weight in pillar)": ", ".join(f"{m} ({mw})" for m, (pp, mw) in C.METRIC_WEIGHTS.items() if pp == p)}
+                          for p, w in C.PILLAR_WEIGHTS.items()]))
+    st.markdown("**Scoring bands** (first matching band gives the points; COURSE vs OURS cut-offs are marked in config.py)")
+    show_df(pd.DataFrame([{"metric": k, "bands": " · ".join(f"{op} {b} -> {pts}" if op != "else" else f"else -> {pts}" for op, b, pts in v)}
+                          for k, v in C.BANDS.items()]))
+    st.markdown(f"**Actions.** Knock-outs first (any one -> Exit): K1 M > -2.22 and C >= 4; K2 Ohlson P > 0.5"
+                f"{' confirmed by Altman Z < 2.99 (OURS)' if C.K2_REQUIRE_ALTMAN_CONFIRM else ''}, or Z < 1.81 with F <= 3; "
+                f"K3 auditor resignation or modified opinion; K4 CFO < 0 two years with rising net debt "
+                f"({'Introduction-stage exemption only if PAT <= 0, OURS' if C.K4_INTRO_EXEMPT_ONLY_IF_LOSS else 'not introduction stage'}). "
+                f"Then ETS >= {C.ETS_ADD} and Cash-Verified P/E <= {C.CVPE_PREMIUM_LIMIT}x peer median -> Add; "
+                f"ETS >= {C.ETS_ADD} but expensive, or {C.ETS_HOLD}-{C.ETS_ADD - 1} -> Hold at half weight; below {C.ETS_HOLD} -> Exit. "
+                f"Coverage below {C.COVERAGE_MIN_FOR_ADD:.0%} blocks Add.")
+    st.markdown("### Formulas used (from the session decks)")
+    seen, frows = set(), []
+    for mid, r in (an.get("latest") or (ban or {}).get("latest") or {}).items():
+        if r.name in seen:
+            continue
+        seen.add(r.name)
+        frows.append({"metric": r.name, "formula": r.formula, "deck": r.deck})
+    show_df(pd.DataFrame(frows).sort_values("deck"))
+    st.markdown("### Validation checks")
+    if not CASE_VIEW or "latest" not in an:
+        st.caption("Validation covers the EMS case study only. Pick one of those five companies to see it.")
+    else:
+        import validation as VAL
+        fp_ = VAL.false_positive_table(std, analyses, U.CASE_STUDY)
+        st.markdown(f"**V4 false positives:** {fp_.attrs.get('summary', 'n/a')} across the five firms. The tool separates "
+                    "firms; it does not flag everyone.")
+        show_df(fp_)
+        _, pairs_ = VAL.redundancy(analyses, U.CASE_STUDY)
+        st.markdown("**V7 redundancy:** scored metrics with |r| > 0.8 across all firm-years (Pearson, n >= 8).")
+        if len(pairs_):
+            show_df(pairs_)
+        else:
+            st.caption("No pair above 0.8.")
+        st.caption("Not testable (too few firm-years or constant): " + ", ".join(pairs_.attrs.get("excluded", [])) +
+                   ". Weights were not changed after this check; the overlap is disclosed instead. Weight and threshold "
+                   "sensitivity, point-in-time and back-test results are in the Excel export (Sens_*, PointInTime, Backtest_sens).")
+    st.markdown("### Data permissions")
+    for b_ in C.DATA_RULES:
+        st.markdown(f"- {b_}")
+    st.markdown("### Data")
+    st.markdown("- Company list: Upstox public instruments file (names and symbols only, no prices), cached 24 h. Peers: "
+                "Yahoo industry screen, nearest market cap. Only the selected company and its peers are fetched.\n"
+                "- yfinance: annual and quarterly statements, price history, market cap (live, cached 6 h); "
+                f"live quote every {C.PRICE_TTL_MIN} min.\n"
+                "- NSE: shareholding and announcements (live, cached 6 h). Promoter pledge from each quarter's "
+                "shareholding-pattern XBRL filed with NSE, because NSE's pledge dataset is empty.\n"
+                "- World Bank: India GDP deflator for Ohlson's size term (beyond course adaptation).\n"
+                "- Without Yahoo: US SEC filings (automatic), stored annual-report figures (historical) and your own uploads. See Data sources.\n"
+                "- Stored: backtest_history.csv and company_filings. Any failed fetch shows the last good pull with 'stale since'.")
+    st.markdown("### AI use and reliability checks")
+    st.markdown("- Python computes every number; anomaly detection is Python.\n"
+                "- The LLM (Google Gemini, free tier) sees only the JSON pack; the system prompts are in ai_layer.py and in the prompt log.\n"
+                "- A verifier checks every number in a memo or answer against the JSON; one automatic rewrite on failure. "
+                "It confirms a number exists in the JSON, not that it is attached to the right metric: read the memo against the JSON.\n"
+                "- The decision comes from the score rules; the model may explain it but not change it.\n"
+                "- Every call is logged to logs/ai_calls.jsonl (time, prompt, response, verification, tokens).")
+    st.markdown("### Limitations")
+    st.markdown(f"- About 4 years of annual data from yfinance; two-year scores give 3 data points.\n"
+                f"- Cash-flow accrual: the deck's worked example adds the investment outflow as positive; this app uses "
+                f"`{C.CF_ACCRUAL_CFI_SIGN}` (config.CF_ACCRUAL_CFI_SIGN).\n"
+                "- Ohlson's probability is sensitive to units (Rs crore and India deflator vs Ohlson's US$ million and 1968 index). "
+                "Its 6.03 x TL/TA term also penalises the supplier-credit funding common in EMS, so K2 asks Altman Z to agree.\n"
+                "- DSCR is a historical proxy; Indian cash-flow statements can include loan roll-overs in repayments.\n"
+                "- Regression-based AEM/REM models were left out: 5 firms x 4 years is too small.\n"
+                "- Benford on published statements has a small n; it points where to look, nothing more.")
+    if "xlsx" in st.session_state and st.session_state["xlsx"][2] == SEL:
+        data, name, _ = st.session_state["xlsx"]
+        st.download_button("Download data & calculations (Excel)", data, file_name=name, key="dl2",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    else:
+        st.caption("Use 'Build Excel export' in the sidebar to create the data & calculation file.")
+
+
+OPEN_PAGES = ("Company explorer", "Historical backtesting", "Methodology", "Data sources")     # work without a selected company's accounts
 if not fy or "latest" not in an:
+    if page in OPEN_PAGES:
+        {"Company explorer": page_explorer, "Historical backtesting": page_backtest, "Methodology": page_methodology,
+         "Data sources": page_sources}[page]()
+        st.stop()
     st.title(nm(tk))
-    got = {k: p_ for k, p_ in uni["companies"][tk].items() if p_["status"] == "failed"}
-    st.error(f"No usable annual statements for {tk}. " + (f"Yahoo has no data for this symbol ({got['yf_history']['error']})."
-             if "yf_history" in got else "Yahoo has no year with revenue, profit, cash flow and total assets for it.")
-             + " Nothing is estimated. Pick another company in the sidebar.")
-    show_df(D.fetch_log({"companies": {tk: uni["companies"][tk]}, "deflator": uni["deflator"]}))
+    failed_ = {k: p_ for k, p_ in uni["companies"].get(tk, {}).items() if p_["status"] == "failed"}
+    st.info(f"**No statements for {nm(tk)} yet.** "
+            + (f"Yahoo has no data for this symbol ({failed_['yf_history'].get('error')})." if "yf_history" in failed_ else
+               f"The source did not answer ({failed_['filing'].get('error')}). Press Refresh data to try again." if "filing" in failed_ else
+               "No usable year was found." if C.ALLOW_YAHOO else
+               "Its automatic source needs permission we do not have on this server.") + " Nothing is estimated.")
+    if page == "Market data":
+        delayed_chart(tk)
+    ready = [t_ for t_ in HAVE if t_ != tk]
+    if ready:
+        st.markdown("##### Open a company that is ready")
+        cols_ = st.columns(min(4, len(ready)))
+        for i_, t_ in enumerate(ready):
+            cols_[i_ % len(cols_)].button(nm(t_), key=f"open_{t_}", width="stretch", on_click=open_company, args=(t_,))
+    st.markdown("##### Or add this company yourself")
+    upload_box()
     st.stop()
 
 V = SC.view_year(sc, an, fy)
@@ -383,17 +716,24 @@ def pill(text, tone):
     return f"<span class='pill' style='color:{fg};background:{bg}'>{text}</span>"
 
 
+data_pill = pill({"auto": "↻ ", "filed": "▤ ", "upload": "↑ "}.get(KIND, "") + P.KINDS[KIND], "muted")
 tone_ = "muted" if sc.scope else {"Add": "green", "Exi": "red"}.get(dec["action"][:3], "amber")
 trust = pill("○ Not rated: sector analysis", "muted") if sc.scope else pill(
     f"{'✓' if tone_ == 'green' else '▲' if tone_ == 'red' else '●'} Earnings Trust Score {f_(ets_d['ets'])} · {dec['action']}", tone_)
 st.markdown(
     f"<div class='co'><div class='co-id'><div class='mono'>{U.symbol_of(tk)[:3]}</div><div><div class='co-n'>{sc.name}</div>"
     f"<div class='small'>NSE: {U.symbol_of(tk)} &nbsp;·&nbsp; {SECTOR['name']} &nbsp;·&nbsp; "
-    f"Market cap ₹{mkt.get('mcap_live') or float('nan'):,.0f} cr &nbsp;·&nbsp; {fy}{' (past year)' if V['historical'] else ''}</div>"
-    f"<div style='margin-top:6px'>{trust}</div></div></div>"
-    f"<div><div class='px'>₹{px_ or float('nan'):,.2f}</div><div style='text-align:right;font-size:12.5px'>{day}</div>"
-    f"<div class='small' style='text-align:right'>Delayed price, set {mkt.get('price_time') or mkt.get('price_live_date')}</div></div>"
-    "</div>", unsafe_allow_html=True)
+    f"{crore(mkt.get('mcap_live'), 'Market cap ') + ' &nbsp;·&nbsp; ' if mkt.get('mcap_live') else ''}{fy}{' (past year)' if V['historical'] else ''}</div>"
+    f"<div style='margin-top:6px'>{trust} {data_pill}</div></div></div>"
+    + (f"<div><div class='px'>₹{px_:,.2f}</div><div style='text-align:right;font-size:12.5px'>{day}</div>"
+       f"<div class='small' style='text-align:right'>{'Price' if mkt.get('price_manual') else 'Delayed price, set'} "
+       f"{mkt.get('price_time') or mkt.get('price_live_date')}</div></div>" if px_ else
+       "<div class='small' style='text-align:right'>No share price loaded.<br>Add one under Data sources.</div>")
+    + "</div>", unsafe_allow_html=True)
+if page == "Overview" and KIND in ("filed", "upload"):
+    st.caption({"filed": f"Historical data: company annual reports, {kind_meta.get('fetched_at')}. It does not update by itself. Every figure's "
+                         "document and page are in the Export centre.",
+                "upload": "Figures come from the file you uploaded. They have not been checked."}[KIND])
 if sc.scope and page in ("Overview", "Forensic analysis"):
     st.caption(f"{sc.scope['unrated']}. Sector: {sc.scope['why']}. {sc.currency_note}")
 for c_ in U.data_checks(sc, an):
@@ -492,7 +832,7 @@ if page == "Overview":
                 w_ = row_.iloc[0]
                 cells.append((w_["name"], w_["show"], f"{w_['show_prior']} a year ago · peers {w_['show_median']}", []))
         for k_, l_ in (("pe", "P/E"), ("pb", "P/B"), ("div_yield", "Dividend yield")):
-            cells.append((l_, fmt(an["latest"].get(k_)), "on the delayed price", []))
+            cells.append((l_, fmt(an["latest"].get(k_)), "on the delayed price" if px_ else "needs a price", []))
         cells = cells[:6]
     else:
         for mid_, l_, hi_ in (("rev_growth", "Revenue growth", True), ("cce", "CFO / EBITDA", True),
@@ -507,7 +847,8 @@ if page == "Overview":
     g_items = []
     g_items.append(("1 · What am I looking at?",
                     f"<b>{tk.split('.')[0]}</b>, {fy}, vs {len(TICKERS) - 1} {'EMS' if CASE_VIEW else 'industry'} peers<br>"
-                    + (chip("data fresh", K["green"]) if not fresh_bad else chip(f"{len(fresh_bad)} source(s) stale/failed", K["amber"]))
+                    + (chip({"auto": "data fresh", "filed": "historical filings", "upload": "your upload"}.get(KIND, "data"),
+                            K["green"] if KIND == "auto" else K["muted"]) if not fresh_bad else chip(f"{len(fresh_bad)} source(s) stale/failed", K["amber"]))
                     + ("" if sc.scope else f" <span class='small'>coverage {ets_d['coverage']:.0%}</span>")))
     perf = []
     for mid_, lab_, hi_ in (("rev_growth", "Revenue", True), ("cfo_pat_3y", "CFO/PAT", True), ("roic", "ROIC", True)):
@@ -628,23 +969,7 @@ if page == "Overview":
 # COMPANY EXPLORER
 # ===========================================================================
 if page == "Company explorer":
-    st.markdown("### Company explorer")
-    st.caption(f"{len(NAMES):,} NSE main-board companies. Names and symbols only: financial data is fetched when you open a company.")
-    flt = st.text_input("Filter by name, symbol or ISIN", key="explore_q")
-    tbl_m = pd.DataFrame(master.get("payload") or [])
-    if len(tbl_m):
-        if flt:
-            tbl_m = tbl_m[tbl_m[["symbol", "name", "legal_name", "isin"]].apply(
-                lambda c_: c_.str.contains(flt, case=False, regex=False, na=False)).any(axis=1)]
-        tbl_m = tbl_m.reset_index(drop=True)
-        ev_ = st.dataframe(tbl_m[["symbol", "name", "isin", "series"]], hide_index=True, width="stretch", height=460,
-                           on_select="rerun", selection_mode="single-row", key=f"explore_{flt}")
-        sel_ = ev_.selection.rows if ev_ else []
-        st.caption(f"{len(tbl_m):,} shown. Tick a row, then open it.")
-        if sel_ and st.button(f"Open {tbl_m.loc[sel_[0], 'name']}", type="primary", icon=":material/open_in_new:"):
-            st.session_state["open_company"] = tbl_m.loc[sel_[0], "symbol"] + ".NS"
-            st.session_state["page"] = "Overview"
-            st.rerun()
+    page_explorer()
 
 # ===========================================================================
 # MARKET DATA
@@ -666,16 +991,20 @@ if page == "Market data":
             fp.update_xaxes(showgrid=False)
             show_fig(fp, key="price_hist")
             st.caption(f"Daily closes to {ph_.index[-1]:%d %b %Y}, {mkt.get('price_history_source')}. Delayed, not real time.")
+        else:
+            delayed_chart(tk)
     with m2:
         st.markdown("##### Key statistics")
-        stats = [{"statistic": "Market cap", "value": f"₹{mkt.get('mcap_live') or float('nan'):,.0f} cr"}]
+        stats = [{"statistic": "Market cap", "value": crore(mkt.get("mcap_live"))}]
         if mkt.get("high_52w"):
             stats.append({"statistic": "52-week range (closes)", "value": f"₹{mkt['low_52w']:,.0f} to ₹{mkt['high_52w']:,.0f}"})
         for k_ in ("pe", "cv_pe", "pb", "ev_ebitda", "pocf", "peg", "div_yield", "eps"):
             if an["latest"].get(k_) is not None:
                 stats.append({"statistic": an["latest"][k_].name, "value": fmt(an["latest"][k_])})
         show_df(pd.DataFrame(stats))
-        st.caption(f"Multiples use {an['fy']} statements and the delayed price.")
+        st.caption(f"Multiples use {an['fy']} statements and "
+                   + ("the price you entered." if mkt.get("price_manual") else "the delayed price." if px_ else
+                      "a share price. None is loaded: add one under Data sources."))
         prom = (sc.nse or {}).get("promoter")
         if prom is not None and len(prom):
             st.markdown("##### Promoter holding, %")
@@ -685,6 +1014,12 @@ if page == "Market data":
         elif not CASE_VIEW:
             st.caption("Shareholding is off. " + ("Turn on 'Load NSE filings' under Year and peers." if C.ALLOW_NSE
                                                   else "NSE sources are off in public mode."))
+
+# ===========================================================================
+# DATA SOURCES
+# ===========================================================================
+if page == "Data sources":
+    page_sources()
 
 # ===========================================================================
 # FINANCIAL ANALYSIS
@@ -725,7 +1060,7 @@ if page == "Financial analysis":
             have = [f for f in flds if any(not math.isnan(sc.v(f, y)) for y in sc.years)]
             show_df(pd.DataFrame([{"₹ crore": S.LABEL[f], **{y: ("-" if math.isnan(sc.v(f, y)) else f"{sc.v(f, y):,.0f}")
                                                              for y in sc.years}} for f in have]))
-            st.caption("Source: Yahoo Finance annual statements. Every cell's source is in the Export centre. " + sc.currency_note)
+            st.caption(("Source: Yahoo Finance annual statements" if not sc.pulls_meta.get("filing") else f"Source: {sc.pulls_meta['filing']['source']}") + ". Every cell's source is in the Export centre. " + sc.currency_note)
 
 # ===========================================================================
 # FORENSIC ANALYSIS
@@ -926,7 +1261,7 @@ if page == "Peer comparison":
     tbl["Sloan"] = tbl["Sloan"].map(lambda v: "-" if v is None or (isinstance(v, float) and math.isnan(v)) else f"{v * 100:.1f}%")
     if sc.scope:       # no score outside the case study: show multiples instead
         g_ = lambda t_, k_: fmt(analyses[t_]["latest"].get(k_))  # noqa: E731
-        tbl = pd.DataFrame([{"company": nm(t_), "FY": analyses[t_]["fy"], "Mkt cap Rs cr": f"{std[t_].market.get('mcap_live') or float('nan'):,.0f}",
+        tbl = pd.DataFrame([{"company": nm(t_), "FY": analyses[t_]["fy"], "Mkt cap Rs cr": crore(std[t_].market.get("mcap_live")),
                              "P/E": g_(t_, "pe"), "P/B": g_(t_, "pb"), "EV/EBITDA": g_(t_, "ev_ebitda"), "Revenue growth": g_(t_, "rev_growth"),
                              "ROIC": g_(t_, "roic"), "CFO/PAT 3y": g_(t_, "cfo_pat_3y"), "Sloan": g_(t_, "sloan")}
                             for t_ in TICKERS if "latest" in analyses[t_]])
@@ -937,7 +1272,7 @@ if page == "Peer comparison":
                 if any(x_ != "-" for x_ in col_v):
                     tbl[l_] = col_v
         show_df(tbl)
-        st.caption(f"Peers: {peer_how}. N/A = not applicable to the sector; missing = not on Yahoo.")
+        st.caption(f"Peers: {peer_how}. N/A = not applicable to the sector; missing = not in the data.")
     else:
         show_df(tbl.drop(columns=["focal"]))
 
@@ -1173,182 +1508,13 @@ if page == "AI analyst":
 # BACK-TEST
 # ===========================================================================
 if page == "Historical backtesting":
-    st.markdown("### Back-test: Coffee Day Enterprises (stored history)")
-    note("Source: <b>backtest_history.csv</b>, the only non-live data in this product. Each figure carries an "
-         "annual-report page reference. FY-end prices come live from yfinance history.")
-    if ban is None or "latest" not in (ban or {}):
-        filled = 0
-        try:
-            raw = pd.read_csv(C.BACKTEST_CSV, dtype=str).fillna("")
-            filled = int((raw["value"].str.strip() != "").sum())
-            total = len(raw)
-        except Exception:  # noqa: BLE001
-            total = 0
-        st.warning(f"The template is not filled yet ({filled} of {total} figures). See README section 7.")
-    else:
-        ys = sorted(ban["ets_by_year"], key=lambda s: int(s[2:]))
-        e_ = [ban["ets_by_year"][y]["ets"] for y in ys]
-        f5 = go.Figure()
-        for lo, hi, col in ((0, 50, K["t_red"]), (50, 70, K["t_amber"]), (70, 100, K["t_green"])):
-            f5.add_hrect(y0=lo, y1=hi, fillcolor=col, opacity=0.55, line_width=0, layer="below")
-        f5.add_trace(go.Scatter(x=ys, y=e_, mode="lines+markers+text", text=[f_(v) for v in e_], textposition="top center",
-                                line=dict(color=K["claret"], width=2), marker=dict(size=9), showlegend=False,
-                                hovertemplate="%{x}: ETS %{y:.0f}<extra></extra>"))
-        f5.add_shape(type="line", x0=ys[-1], x1=ys[-1], y0=0, y1=100, line=dict(color=K["ink"], dash="dot"))
-        f5.add_annotation(x=ys[-1], y=97, text="last FY before Jul 2019 collapse", showarrow=False, xanchor="right",
-                          font=dict(size=11, color=K["muted"]))
-        f5 = base_layout(f5, h=320, title=dict(text="Earnings Trust Score by year", font=dict(size=13)))
-        f5.update_yaxes(range=[0, 100])
-        show_fig(f5, key="bt")
-        rows, kos = [], {}
-        for y in ys:
-            ks = SC.knockouts(bt, {**ban, "fy": y, "latest": ban["years"][y]})
-            kos[y] = [k["id"] for k in ks]
-            e = ban["ets_by_year"][y]
-            rows.append({"FY": y, "ETS": "-" if e["ets"] is None else f"{e['ets']:.0f}", "coverage": f"{e['coverage']:.0%}",
-                         **{p: ("-" if d["score"] is None else f"{d['score']:.0f}") for p, d in e["pillars"].items()},
-                         "knock-outs": ", ".join(kos[y]) or "none"})
-        # V2 verdict + lead time (computed, not typed)
-        ets_ = {y: ban["ets_by_year"][y]["ets"] for y in ys}
-        flagged = {y: bool(kos[y]) or (ets_[y] is not None and ets_[y] < C.ETS_HOLD) for y in ys}
-        e16, e18 = ets_.get("FY16"), ets_.get("FY18")
-        drop_ok = e16 is not None and e18 is not None and e16 - e18 >= C.BACKTEST_PASS_DROP
-        v2 = ("FY18" in flagged) and (flagged["FY18"] or drop_ok)
-        listed = [y for y in ys if y in bt.market.get("price_fy_end", {})]       # years with a traded price
-        first = next((y for y in listed if flagged[y]), None)
-        event = pd.Timestamp(C.BACKTEST_EVENT_DATE)
-        if first:
-            avail = pd.Timestamp(bt.fy_end[first]) + pd.Timedelta(days=C.RESULTS_LAG_DAYS)
-            lead = (event - avail).days / 30.44
-            lead_txt = (f"First flag on data a listed investor could see: <b>{first}</b> "
-                        f"({', '.join(kos[first]) or 'ETS < ' + str(C.ETS_HOLD)}), usable from about {avail:%d %b %Y} "
-                        f"(year-end + {C.RESULTS_LAG_DAYS} days), <b>{lead:.0f} months</b> before the {event:%b %Y} collapse.")
-        else:
-            lead_txt = "No listed year was flagged before the collapse."
-        tone = K["green"] if v2 else K["red"]
-        st.markdown(f"<div style='border-left:4px solid {tone};padding:6px 12px;background:{K['card']};margin:6px 0'>"
-                    f"<b>V2 back-test: {'PASS' if v2 else 'FAIL'}.</b> FY18: ETS {f_(e18)}, knock-outs "
-                    f"{', '.join(kos.get('FY18', [])) or 'none'}; ETS change FY16 to FY18 {f_(None if e16 is None or e18 is None else e18 - e16)} pts. "
-                    f"{lead_txt}</div>", unsafe_allow_html=True)
-        show_df(pd.DataFrame(rows))
-        st.caption(f"Pass test (Design Spec 3): FY18 data gives ETS < {C.ETS_HOLD} or a knock-out, or ETS falls "
-                   f"{C.BACKTEST_PASS_DROP}+ points FY16 -> FY18. FY14-FY16 are IGAAP and FY17 onward Ind AS: a known break. "
-                   "FY14-FY15 are pre-listing (IPO Nov 2015): no price, so no market-based tests.")
-        # what drove the flags (computed metric values, per year)
-        drv = [("altman_z", "Altman Z"), ("ohlson_p", "Ohlson P"), ("pledge_pct", "Pledge % of promoter"),
-               ("cce", "CFO / EBITDA"), ("sloan", "Sloan ratio"), ("m_score", "Beneish M"), ("c_score", "Montier C"),
-               ("f_score", "Piotroski F"), ("gov_events", "Audit / governance level")]
-        other_ = (bt.nse.get("manual_other") or {})
-        fx = lambda v: f"{v:.2f}" if abs(v) < 10 else f"{v:.1f}"  # noqa: E731
-        drows = []
-        for mid, lab in drv:
-            row = {"metric": lab}
-            for y in ys:
-                r_ = ban["years"][y].get(mid)
-                row[y] = "-" if r_ is None or r_.value is None or pd.isna(r_.value) else fx(r_.value)
-            drows.append(row)
-        row = {"metric": "RPT advances / revenue (S7-8, manual)"}
-        for y in ys:
-            a_, rv = (other_.get(y, {}).get("rpt_advances") or {}).get("value"), bt.v("revenue", y)
-            row[y] = "-" if a_ is None or pd.isna(a_) or pd.isna(rv) or not rv else f"{100 * a_ / rv:.1f}%"
-        drows.append(row)
-        st.markdown("**What the tool saw, year by year**")
-        show_df(pd.DataFrame(drows))
-        st.caption("Reading: accrual tests (Sloan, CFO/EBITDA, Beneish M) stayed clean because the cash left through "
-                   "related-party loans, not through booked profit. The flags came from distress (Altman Z with Ohlson P, K2), "
-                   "rising promoter pledge and related-party advances. Pointers for diligence, not proof of fraud.")
-        other = (bt.nse.get("manual_other") or {})
-        if other:
-            st.markdown("**Manual exhibits (not scored)**")
-            show_df(pd.DataFrame([{"FY": y, "item": k, "value": d["value"], "source": d["source"]}
-                                  for y, dd in other.items() for k, d in dd.items()]))
+    page_backtest()
 
 # ===========================================================================
 # METHODOLOGY
 # ===========================================================================
 if page == "Methodology":
-    st.markdown("### Who, what problem, what decision")
-    st.markdown(f"**User:** {C.STAKEHOLDER}.  \n**Problem:** EMS stocks are priced on reported earnings growth; the fund's "
-                "screens do not test whether earnings are backed by cash or whether disclosures are reliable.  \n"
-                "**Decision:** Add / Hold at half weight / Exit, re-run after each result and shareholding filing.")
-    if sc.scope:
-        st.markdown(f"### What applies to {sc.name}")
-        st.caption(f"{sc.scope['family_label']}: {sc.scope['why']}. {sc.scope['unrated']}.")
-        show_df(U.scope_table(sc.scope, an["latest"]))
-    st.markdown("### Earnings Trust Score (EMS case study)")
-    show_df(pd.DataFrame([{"pillar": p, "name": C.PILLAR_NAMES[p], "weight": w,
-                           "metrics (weight in pillar)": ", ".join(f"{m} ({mw})" for m, (pp, mw) in C.METRIC_WEIGHTS.items() if pp == p)}
-                          for p, w in C.PILLAR_WEIGHTS.items()]))
-    st.markdown("**Scoring bands** (first matching band gives the points; COURSE vs OURS cut-offs are marked in config.py)")
-    show_df(pd.DataFrame([{"metric": k, "bands": " · ".join(f"{op} {b} -> {pts}" if op != "else" else f"else -> {pts}" for op, b, pts in v)}
-                          for k, v in C.BANDS.items()]))
-    st.markdown(f"**Actions.** Knock-outs first (any one -> Exit): K1 M > -2.22 and C >= 4; K2 Ohlson P > 0.5"
-                f"{' confirmed by Altman Z < 2.99 (OURS)' if C.K2_REQUIRE_ALTMAN_CONFIRM else ''}, or Z < 1.81 with F <= 3; "
-                f"K3 auditor resignation or modified opinion; K4 CFO < 0 two years with rising net debt "
-                f"({'Introduction-stage exemption only if PAT <= 0, OURS' if C.K4_INTRO_EXEMPT_ONLY_IF_LOSS else 'not introduction stage'}). "
-                f"Then ETS >= {C.ETS_ADD} and Cash-Verified P/E <= {C.CVPE_PREMIUM_LIMIT}x peer median -> Add; "
-                f"ETS >= {C.ETS_ADD} but expensive, or {C.ETS_HOLD}-{C.ETS_ADD - 1} -> Hold at half weight; below {C.ETS_HOLD} -> Exit. "
-                f"Coverage below {C.COVERAGE_MIN_FOR_ADD:.0%} blocks Add.")
-    st.markdown("### Formulas used (from the session decks)")
-    seen, frows = set(), []
-    for mid, r in an["latest"].items():
-        if r.name in seen:
-            continue
-        seen.add(r.name)
-        frows.append({"metric": r.name, "formula": r.formula, "deck": r.deck})
-    show_df(pd.DataFrame(frows).sort_values("deck"))
-    st.markdown("### Validation checks")
-    if not CASE_VIEW:
-        st.caption("Validation covers the EMS case study only. Pick one of those five companies to see it.")
-    else:
-        import validation as VAL
-        fp_ = VAL.false_positive_table(std, analyses, U.CASE_STUDY)
-        st.markdown(f"**V4 false positives:** {fp_.attrs.get('summary', 'n/a')} across the five firms. The tool separates "
-                    "firms; it does not flag everyone.")
-        show_df(fp_)
-        _, pairs_ = VAL.redundancy(analyses, U.CASE_STUDY)
-        st.markdown("**V7 redundancy:** scored metrics with |r| > 0.8 across all firm-years (Pearson, n >= 8).")
-        if len(pairs_):
-            show_df(pairs_)
-        else:
-            st.caption("No pair above 0.8.")
-        st.caption("Not testable (too few firm-years or constant): " + ", ".join(pairs_.attrs.get("excluded", [])) +
-                   ". Weights were not changed after this check; the overlap is disclosed instead. Weight and threshold "
-                   "sensitivity, point-in-time and back-test results are in the Excel export (Sens_*, PointInTime, Backtest_sens).")
-    st.markdown("### Data permissions (deployment blockers)")
-    for b_ in C.DEPLOYMENT_BLOCKERS:
-        st.markdown(f"- {b_}")
-    st.markdown("### Data")
-    st.markdown("- Company list: Upstox public instruments file (names and symbols only, no prices), cached 24 h. Peers: "
-                "Yahoo industry screen, nearest market cap. Only the selected company and its peers are fetched.\n"
-                "- yfinance: annual and quarterly statements, price history, market cap (live, cached 6 h); "
-                f"live quote every {C.PRICE_TTL_MIN} min.\n"
-                "- NSE: shareholding and announcements (live, cached 6 h). Promoter pledge from each quarter's "
-                "shareholding-pattern XBRL filed with NSE, because NSE's pledge dataset is empty.\n"
-                "- World Bank: India GDP deflator for Ohlson's size term (beyond course adaptation).\n"
-                "- Stored: backtest_history.csv only. Any failed fetch shows the last good pull with 'stale since'.")
-    st.markdown("### AI use and reliability checks")
-    st.markdown("- Python computes every number; anomaly detection is Python.\n"
-                "- The LLM (Google Gemini, free tier) sees only the JSON pack; the system prompts are in ai_layer.py and in the prompt log.\n"
-                "- A verifier checks every number in a memo or answer against the JSON; one automatic rewrite on failure. "
-                "It confirms a number exists in the JSON, not that it is attached to the right metric: read the memo against the JSON.\n"
-                "- The decision comes from the score rules; the model may explain it but not change it.\n"
-                "- Every call is logged to logs/ai_calls.jsonl (time, prompt, response, verification, tokens).")
-    st.markdown("### Limitations")
-    st.markdown(f"- About 4 years of annual data from yfinance; two-year scores give 3 data points.\n"
-                f"- Cash-flow accrual: the deck's worked example adds the investment outflow as positive; this app uses "
-                f"`{C.CF_ACCRUAL_CFI_SIGN}` (config.CF_ACCRUAL_CFI_SIGN).\n"
-                "- Ohlson's probability is sensitive to units (Rs crore and India deflator vs Ohlson's US$ million and 1968 index). "
-                "Its 6.03 x TL/TA term also penalises the supplier-credit funding common in EMS, so K2 asks Altman Z to agree.\n"
-                "- DSCR is a historical proxy; Indian cash-flow statements can include loan roll-overs in repayments.\n"
-                "- Regression-based AEM/REM models were left out: 5 firms x 4 years is too small.\n"
-                "- Benford on published statements has a small n; it points where to look, nothing more.")
-    if "xlsx" in st.session_state and st.session_state["xlsx"][2] == SEL:
-        data, name, _ = st.session_state["xlsx"]
-        st.download_button("Download data & calculations (Excel)", data, file_name=name, key="dl2",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    else:
-        st.caption("Use 'Build Excel export' in the sidebar to create the data & calculation file.")
+    page_methodology()
 
 # ===========================================================================
 # EXPORT CENTRE
