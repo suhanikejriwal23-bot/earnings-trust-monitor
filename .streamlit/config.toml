@@ -1,0 +1,28 @@
+[theme]
+base = "light"
+primaryColor = "#0A8F66"
+backgroundColor = "#F5F6F3"
+secondaryBackgroundColor = "#EEF1EE"
+textColor = "#161B1F"
+borderColor = "#E2E6E1"
+showWidgetBorder = true
+baseRadius = "9px"
+font = "Instrument Sans:https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&display=swap"
+headingFont = "Newsreader:https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap"
+
+[theme.sidebar]
+backgroundColor = "#1C2024"
+secondaryBackgroundColor = "#252A2F"
+textColor = "#C4CBD0"
+borderColor = "#30363C"
+primaryColor = "#34C08E"
+
+[server]
+headless = false
+runOnSave = false
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"

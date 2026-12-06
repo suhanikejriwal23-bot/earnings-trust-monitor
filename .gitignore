@@ -1,0 +1,49 @@
+# ---- secrets and credentials: never commit ----
+.streamlit/secrets.toml
+.streamlit/secrets*.toml
+!.streamlit/secrets.toml.example
+.env
+.env.*
+*.pem
+*.key
+*.p12
+credentials*.json
+client_secret*.json
+service_account*.json
+token*.json
+
+# ---- Python ----
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+
+# ---- caches, logs and generated output ----
+cache/
+exports/
+logs/
+probe_out/
+*.log
+*.pkl
+*.xlsx
+*.zip
+test_run_output.txt
+qa_report.txt
+diagnostic_report.*
+keep_awake.png
+
+# ---- local only ----
+dev/
+.vscode/
+.claude/
+CLAUDE.md
+requirements-working.txt
+docs/reference/
+docs/HANDOVER.md
+docs/screenshots_mockdata/
+references/ui_prototype/
+.DS_Store
+Thumbs.db

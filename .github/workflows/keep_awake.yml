@@ -1,0 +1,22 @@
+name: keep-app-awake
+on:
+  # Off until the app is live and public. To switch on, remove the two "# " below and add the APP_URL secret.
+  # schedule:
+  #   - cron: "17 */6 * * *"      # every 6 hours (UTC)
+  workflow_dispatch:            # lets you run it by hand from the Actions tab
+jobs:
+  visit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install playwright && python -m playwright install --with-deps chromium
+      - run: python tools/keep_awake.py
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keep-awake-screenshot
+          path: keep_awake.png
