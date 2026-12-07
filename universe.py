@@ -93,8 +93,10 @@ def suggest_peers(ticker: str, info: dict, known: set | None = None, n: int | No
     if is_case_study(ticker):
         return [t for t in CASE_STUDY if t != ticker], "validated EMS case-study peers"
     if not C.ALLOW_YAHOO:
-        same = [t for t, m in C.SEC_FILERS.items() if t != ticker and m["industry"] == info.get("industry")]
-        return same, ("same industry, with filings on SEC EDGAR" if same else "pick peers by hand: the automatic screen needs Yahoo")
+        import providers as P
+        sid = C.FILING_SECTORS.get(ticker)
+        same = [t for t in P.available() if t != ticker and sid and C.FILING_SECTORS.get(t) == sid][:n]
+        return same, ("same sector, with accounts in the app" if same else "no other company of this sector has accounts in the app: add one under Data sources")
     ind = _yahoo_industry(info)
     if not ind:
         return [], "no industry classification on Yahoo: pick peers by hand"

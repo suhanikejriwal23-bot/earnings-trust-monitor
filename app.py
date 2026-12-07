@@ -17,8 +17,10 @@ from __future__ import annotations
 import io
 import json
 import math
+import sys
 from datetime import timedelta
 from html import escape
+from pathlib import Path
 from urllib.parse import quote
 
 import numpy as np
@@ -26,12 +28,25 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+# After an update Streamlit Cloud can rerun this file with old copies of the other modules still in memory. Reload them once.
+_HERE = Path(__file__).resolve().parent
+_SIG = tuple(sorted((f.name, f.stat().st_mtime_ns) for f in _HERE.glob("*.py")))
+if "config" in sys.modules and getattr(sys, "_etm_sig", None) != _SIG:
+    for _m in [f.stem for f in _HERE.glob("*.py") if f.stem != "app"]:
+        sys.modules.pop(_m, None)
+    st.cache_data.clear()
+    for _k in ("pipe_key", "universe_key"):
+        st.session_state.pop(_k, None)
+
 import ai_layer as AI
 import alerts as A
 import cases as CS
 import config as C
 import data_fetch as D
+import filing_parser as FP
 import providers as P
+import quality as Q
+import ratios as RT
 import scores as SC
 import standardise as S
 import sector_engine as SE
@@ -141,8 +156,30 @@ def crore(x, lead=""):
     return f"{lead}₹{x:,.0f} cr" if x else "-"
 
 
+EMPTY = {"missing": "–", "n.m.": "n.m.", "N/A": "N/A"}
+
+
 def fmt(r):
-    return AI.display(r) if r is not None and r.value is not None else (r.status if r is not None else "-")
+    return AI.display(r) if r is not None and r.value is not None else (EMPTY.get(r.status, "–") if r is not None else "–")
+
+
+@st.cache_resource
+def _ai_counter():
+    return {"day": None, "n": 0}
+
+
+def ai_budget() -> str | None:
+    """Counts one AI request. Returns a message instead when the visitor or the whole app has used its share of the free quota."""
+    c_, today = _ai_counter(), D.now_ist().date()
+    if c_["day"] != today:
+        c_.update(day=today, n=0)
+    mine = st.session_state.get("ai_n", 0)
+    if mine >= C.AI_SESSION_LIMIT:
+        return f"This session has used its {C.AI_SESSION_LIMIT} AI requests. Everything else keeps working."
+    if c_["n"] >= C.AI_DAILY_LIMIT:
+        return "The app has used today's free AI requests. Try again tomorrow. Everything else keeps working."
+    st.session_state["ai_n"], c_["n"] = mine + 1, c_["n"] + 1
+    return None
 
 
 def secret(name):
@@ -204,9 +241,9 @@ def pipeline(uni, quotes):
     key = (st.session_state.get("universe_key"), uni["run_at"], quote_sig(quotes), st.session_state.get("own_data_n", 0))
     if st.session_state.get("pipe_key") != key:
         std = S.standardise_universe(uni)
-        for t_, (px_, when_) in st.session_state.get("own_prices", {}).items():
+        for t_, v_ in st.session_state.get("own_prices", {}).items():
             if t_ in std:
-                P.apply_price(std[t_], px_, when_)
+                P.apply_price(std[t_], *v_)
         for t_, sc_ in std.items():
             S.apply_quote(sc_, quotes.get(t_))   # 15-min live price over the 6-h statement snapshot
         U.apply_scopes(std, CASE_VIEW)           # which models may be used for each company
@@ -225,6 +262,14 @@ def pipeline(uni, quotes):
         st.session_state.update(pipe_key=key, std=std, an=an, bt=bt, ban=ban, defl=defl, quote_sig=quote_sig(quotes))
     s = st.session_state
     return s["std"], s["an"], s["bt"], s["ban"], s["defl"]
+
+
+@st.cache_data(show_spinner=False)
+def sector_panel(tickers, _v):
+    uni_ = {"companies": {t_: P.filing_for(t_) for t_ in tickers}, "deflator": D.fetch_deflator()}
+    std_ = S.standardise_universe(uni_)
+    U.apply_scopes(std_, True)
+    return Q.panel(std_, SC.analyse_universe(std_, uni_, lambda fy_: S.deflator_for(uni_, fy_)))
 
 
 # ===========================================================================
@@ -294,11 +339,13 @@ else:
     with st.spinner(f"Fetching {nm(tk)}..."):
         first = D.fetch_on_demand(tk, include_nse=nse_on)
     info_ = (first.get("yf_info") or {}).get("payload") or C.SEC_FILERS.get(tk, {})
-    auto, peer_how = U.suggest_peers(tk, info_, set(NAMES)) if info_ else ([], "no data")
+    auto, peer_how = U.suggest_peers(tk, info_, set(NAMES)) if info_ or not C.ALLOW_YAHOO else ([], "no data")
     with settings:
-        peers_ = st.multiselect("Peers", [t for t in NAMES if t != tk] + [t for t in auto if t not in NAMES], default=auto,
+        pool_ = [t for t in (NAMES if C.ALLOW_YAHOO else HAVE) if t != tk]
+        peers_ = st.multiselect("Peers", pool_ + [t for t in auto if t not in pool_], default=auto,
                                 format_func=nm, max_selections=C.PEER_MAX, key=f"peers_{tk}",
-                                help=f"Automatic: {peer_how}. Change as you like.")
+                                help=f"Automatic: {peer_how}. Change as you like."
+                                + ("" if C.ALLOW_YAHOO else " Only companies with accounts are listed."))
         if set(peers_) != set(auto):
             peer_how = "picked by hand"
         st.caption(f"Peers: {peer_how}.")
@@ -331,8 +378,8 @@ with st.sidebar:
                         f"<br>Delayed, not real time. Price set {p_.get('price_time_txt')}; fetched {(r_.get('fetched_at') or '')[11:16]}. "
                         f"Checked every {C.PRICE_TTL_MIN} min, statements every {C.CACHE_TTL_HOURS} h.</div>", unsafe_allow_html=True)
         elif not C.ALLOW_YAHOO:
-            st.markdown("<div class='side-card'><b>No automatic price feed</b><br>Valuation needs a price: enter one under Data sources. "
-                        "A delayed chart is under Market data.</div>", unsafe_allow_html=True)
+            st.markdown("<div class='side-card'><b>Prices</b><br>Public display of exchange prices needs a licence, so none load by themselves. "
+                        "See the delayed chart under Market data, or add a price under Data sources.</div>", unsafe_allow_html=True)
         else:
             st.markdown(f"<div class='side-card'><b>Live quote failed.</b> {r_.get('error') or ''} Valuation uses the 6-hour snapshot price.</div>",
                         unsafe_allow_html=True)
@@ -377,6 +424,24 @@ if warn:
 # ===========================================================================
 # Pages that work even when the selected company has no accounts
 # ===========================================================================
+def spark(vals):
+    v_ = [x for x in vals if x is not None]
+    if len(v_) < 2:
+        return ""
+    lo_, hi_ = min(v_), max(v_)
+    xy = [(i * 46 / (len(v_) - 1) + 4, 25 - (x - lo_) / ((hi_ - lo_) or 1) * 20) for i, x in enumerate(v_)]
+    pts_ = " ".join(f"{a:.1f},{b:.1f}" for a, b in xy)
+    return (f"<svg width='54' height='30'><polyline points='{pts_}' fill='none' stroke='{K['claret']}' stroke-width='2'/>"
+            f"<circle cx='{xy[-1][0]:.1f}' cy='{xy[-1][1]:.1f}' r='3' fill='{K['claret']}'/></svg>")
+
+
+def kpi_strip(cells):
+    """cells: (label, value, sub html, sparkline values)"""
+    st.markdown(f"<div class='kpis' style='--n:{len(cells)}'>" + "".join(
+        f"<div class='kpi'><div class='kpi-label'>{l_}</div><div class='kpi-v'>{v_}</div><div class='kpi-s'>{s_ or '&nbsp;'}</div>{spark(sp_)}</div>"
+        for l_, v_, s_, sp_ in cells) + "</div>", unsafe_allow_html=True)
+
+
 def open_company(t_):
     st.session_state["open_company"] = t_
 
@@ -395,29 +460,74 @@ def delayed_chart(t_):
                "Some smaller companies are not on it.")
 
 
+def use_figures(df_, filename, done):
+    st.session_state.setdefault("uploads", {})[tk] = P.upload_record(tk, df_, filename)
+    st.session_state["own_data_n"] = st.session_state.get("own_data_n", 0) + 1
+    st.session_state["up_done"] = done
+    st.session_state["own_msg"] = f"Loaded {len(df_)} figures for {nm(tk)}. Every page now uses them."
+    st.rerun()
+
+
 def upload_box():
     if msg := st.session_state.pop("own_msg", None):
         st.success(msg)
-    st.caption(f"For **{nm(tk)}**. Fill the template from the annual report (consolidated, ₹ crore). Blank cells stay missing. "
-               "Your file is used in this browser session only and is not saved.")
-    u1, u2 = st.columns([1, 2], gap="medium")
-    u1.download_button("Download the template (CSV)", P.template(), file_name="statements_template.csv", mime="text/csv", width="stretch",
-                       icon=":material/download:")
-    up = u2.file_uploader("Filled template, CSV or Excel", type=["csv", "xlsx"], key=f"up_{tk}", max_upload_size=C.UPLOAD_MAX_MB)
-    if up is not None and st.session_state.get("up_done") != (tk, up.file_id):
-        df_, errs, warns = P.parse_upload(up.getvalue(), up.name, tk, nm(tk).rsplit(" (", 1)[0])
-        for w_ in warns:
-            st.warning(w_)
-        for e_ in errs:
-            st.error(e_)
-        if df_ is not None and st.button("Use these figures", type="primary", key="up_use"):
-            st.session_state.setdefault("uploads", {})[tk] = P.upload_record(tk, df_, up.name)
-            st.session_state["own_data_n"] = st.session_state.get("own_data_n", 0) + 1
-            st.session_state["up_done"] = (tk, up.file_id)
-            st.session_state["own_msg"] = f"Loaded {len(df_)} figures for {nm(tk)}. Every page now uses them."
-            st.rerun()
-        if df_ is not None:
-            show_df(df_.pivot_table(index="field", columns="fiscal_year", values="value", aggfunc="first").reset_index())
+    st.caption(f"For **{nm(tk)}**. Your file is used in this browser session only and is not saved.")
+    u_pdf, u_tab = st.tabs(["Annual report (PDF)", "Template (CSV or Excel)"])
+    with u_pdf:
+        st.caption("Upload the company's annual report. The app finds the consolidated statements, reads two years and checks them. "
+                   "It works on most Ind AS reports, not on scanned pages, banks or insurers.")
+        up = st.file_uploader("Annual report, PDF", type=["pdf"], key=f"pdf_{tk}", max_upload_size=C.PDF_MAX_MB)
+        if up is not None and st.session_state.get("up_done") != (tk, up.file_id):
+            ck = f"parsed_{up.file_id}"
+            if ck not in st.session_state:
+                bar = st.progress(0.0, "Reading the report. A 400-page report takes about a minute.")
+                try:
+                    pgs = FP.pdf_pages(up.getvalue(), C.PDF_MAX_PAGES, bar.progress)
+                    o_ = FP.parse(pgs)
+                    op_ = FP.audit_opinion(pgs, o_.pages["BS"][0]) if o_.pages else None
+                except Exception as e_:  # noqa: BLE001  a damaged or locked PDF
+                    o_, op_ = FP.Parsed(problems=[f"The PDF could not be opened ({type(e_).__name__})."]), None
+                bar.empty()
+                st.session_state[ck] = (o_, op_)
+            o_, op_ = st.session_state[ck]
+            for x_ in o_.problems:
+                st.error(x_)
+            if o_.rows and not o_.problems:
+                rows_ = FP.to_long(o_, tk, nm(tk).rsplit(" (", 1)[0], f"uploaded report {up.name[:60]}")
+                if op_:
+                    rows_.append({**rows_[0], "fiscal_year": o_.years[0], "field": "audit_opinion", "value": op_[0], "page": f"PDF p.{op_[1]}",
+                                  "note": "Auditor's report on the consolidated accounts, read by rule"})
+                df_ = pd.DataFrame(rows_, columns=P.COLUMNS)
+                good_ = sum(c_["ok"] for c_ in o_.checks)
+                st.markdown(f"**{o_.years[0]} and {o_.years[1]}**, in ₹ {o_.unit}, from pages "
+                            f"{', '.join(str(x_) for v_ in o_.pages.values() for x_ in v_)}. {good_} of {len(o_.checks)} accounting checks passed.")
+                for c_ in o_.checks:
+                    if not c_["ok"]:
+                        (st.error if c_["hard"] else st.warning)(f"{c_['check']}: {c_['detail']}")
+                show_df(pd.DataFrame([{"line": S.LABEL.get(f_, f_.replace("_", " ")), **{y_: (df_[(df_.field == f_) & (df_.fiscal_year == y_)]["value"].tolist() or [""])[0] for y_ in o_.years},
+                                       "page": df_[df_.field == f_]["page"].iloc[0], "read from": df_[df_.field == f_]["note"].iloc[0]} for f_ in df_["field"].unique()]), height=300)
+                if o_.ok:
+                    st.caption("Compare a few lines with the report before you rely on them.")
+                    if st.button("Use these figures", type="primary", key="pdf_use"):
+                        use_figures(df_, up.name, (tk, up.file_id))
+                else:
+                    st.caption("A check failed, so these figures cannot be used. Fill the template instead.")
+    with u_tab:
+        st.caption("Fill the template from the annual report (consolidated, ₹ crore). Blank cells stay missing.")
+        u1, u2 = st.columns([1, 2], gap="medium")
+        u1.download_button("Download the template (CSV)", P.template(), file_name="statements_template.csv", mime="text/csv", width="stretch",
+                           icon=":material/download:")
+        up2 = u2.file_uploader("Filled template, CSV or Excel", type=["csv", "xlsx"], key=f"up_{tk}", max_upload_size=C.UPLOAD_MAX_MB)
+        if up2 is not None and st.session_state.get("up_done") != (tk, up2.file_id):
+            df_, errs, warns = P.parse_upload(up2.getvalue(), up2.name, tk, nm(tk).rsplit(" (", 1)[0])
+            for w_ in warns:
+                st.warning(w_)
+            for e_ in errs:
+                st.error(e_)
+            if df_ is not None:
+                show_df(df_.pivot_table(index="field", columns="fiscal_year", values="value", aggfunc="first").reset_index())
+                if st.button("Use these figures", type="primary", key="up_use"):
+                    use_figures(df_, up2.name, (tk, up2.file_id))
     if tk in st.session_state.get("uploads", {}) and st.button("Remove my file", key="up_del"):
         st.session_state["uploads"].pop(tk)
         st.session_state["own_data_n"] = st.session_state.get("own_data_n", 0) + 1
@@ -428,6 +538,14 @@ def page_sources():
     st.markdown("### Data sources")
     st.caption("Where each kind of data comes from, and whether it updates by itself.")
     stored = [t_ for t_, k_ in HAVE.items() if k_ == "filed"]
+    n_auto = sum(k_ == "auto" for k_ in HAVE.values())
+    kpi_strip([("Companies you can search", f"{len(NAMES):,}", "names and symbols", []),
+               ("With accounts in the app", f"{len(NAMES):,}" if C.ALLOW_YAHOO else f"{len(HAVE)}",
+                "fetched on demand" if C.ALLOW_YAHOO else f"{len(stored)} annual reports, {n_auto} SEC", []),
+               ("With automatic prices", f"{len(NAMES):,}" if C.ALLOW_YAHOO else "0", "delayed" if C.ALLOW_YAHOO else "needs an exchange licence", []),
+               ("Ratios tested", f"{len(RT.IDS)}", "plus sector metrics", []),
+               ("Forensic models", "8", "by sector", []),
+               ("Trust Score", "5", "validated companies", [])])
     show_df(pd.DataFrame([
         {"source": "Yahoo Finance", "gives": "Statements and delayed prices, any NSE company", "type": P.KINDS["auto"],
          "here": "On" if C.ALLOW_YAHOO else "Off: personal-use data, permission needed"},
@@ -450,6 +568,20 @@ def page_sources():
     base_ = pd.DataFrame([{"ticker": t_, "company": nm(t_), "price": own.get(t_, (None, None))[0],
                            "date": pd.Timestamp(own.get(t_, (None, D.now_ist().date()))[1])} for t_ in TICKERS])
     base_["price"] = base_["price"].astype(float)
+    pf1, pf2 = st.columns([2, 1], vertical_alignment="bottom")
+    pf = pf1.file_uploader("Or load a price file for many companies (CSV or Excel with symbol and price or close)", type=["csv", "xlsx"], key="px_file",
+                           max_upload_size=C.PRICE_FILE_MAX_MB)
+    pd_ = pf2.date_input("Date, if the file has none", value=D.now_ist().date(), max_value=D.now_ist().date(), key="px_file_date")
+    if pf is not None and st.session_state.get("px_done") != pf.file_id:
+        got_, bad_ = P.parse_prices(pf.getvalue(), pf.name, set(NAMES), pd_)
+        for b_ in bad_:
+            st.error(b_)
+        if got_:
+            st.session_state["own_prices"] = {**own, **got_}
+            st.session_state["own_data_n"] = st.session_state.get("own_data_n", 0) + 1
+            st.session_state["px_done"] = pf.file_id
+            st.session_state["own_msg"] = f"Loaded {len(got_):,} prices for this session."
+            st.rerun()
     with st.form("own_price_form", border=False):
         ed = st.data_editor(base_, hide_index=True, width="stretch", disabled=["ticker", "company"], key=f"px_ed_{tk}", column_config={
             "ticker": None, "price": st.column_config.NumberColumn("price, ₹", min_value=0.01, max_value=1e7, format="%.2f"),
@@ -632,6 +764,15 @@ def page_methodology():
         st.caption("Not testable (too few firm-years or constant): " + ", ".join(pairs_.attrs.get("excluded", [])) +
                    ". Weights were not changed after this check; the overlap is disclosed instead. Weight and threshold "
                    "sensitivity, point-in-time and back-test results are in the Excel export (Sens_*, PointInTime, Backtest_sens).")
+    st.markdown("### Experimental earnings-quality score (other sectors)")
+    st.markdown("The same course tests and bands as the Earnings Trust Score. Tests that do not suit a sector are removed and the weights are spread over the rest. "
+                f"It needs data for at least {Q.MIN_COVERAGE:.0%} of the weight. The range comes from {Q.DRAWS} random pillar weights. "
+                "It gives no Add, Hold or Exit, and it does not cover banks, NBFCs or insurers.")
+    pn_ = sector_panel(tuple(sorted(P.available())), _SIG)
+    if pn_["rho"] is not None:
+        st.markdown(f"**Historical check.** Across {pn_['n']} company-years with stored accounts, the rank correlation between the score and the next year's CFO/PAT is "
+                    f"**{pn_['rho']:+.2f}**. " + ("The sign is right but the sample is small, so the score stays experimental."
+                                                  if pn_["rho"] > 0 else "The score does not line up with later cash conversion here, so read it with caution."))
     st.markdown("### Data permissions")
     for b_ in C.DATA_RULES:
         st.markdown(f"- {b_}")
@@ -702,9 +843,12 @@ mkt = sc.market
 # Company header: what am I looking at?
 # ===========================================================================
 SECTOR = U.sector_of(tk, sc)
+QA = Q.assess(sc, an, fy)
 ph_ = sc.raw.get("price_history")
 px_, prev_ = mkt.get("price_live"), None
-if ph_ is not None and len(ph_) > 1 and px_:
+if mkt.get("price_manual"):
+    prev_ = mkt.get("price_prev")
+elif ph_ is not None and len(ph_) > 1 and px_:
     before = ph_.loc[ph_.index.normalize() < pd.Timestamp(mkt.get("price_live_date"))]
     prev_ = float(before["Close"].iloc[-1]) if len(before) else None
 day = "" if not (px_ and prev_) else (f"<span class='{'up' if px_ >= prev_ else 'dn'}'>{'▲' if px_ >= prev_ else '▼'} "
@@ -720,7 +864,8 @@ def pill(text, tone):
 MC_LABEL = f"Market cap at {mkt['valued_at']}: " if mkt.get("valued_at") else "Market cap "
 data_pill = pill({"auto": "↻ ", "filed": "▤ ", "upload": "↑ "}.get(KIND, "") + P.KINDS[KIND], "muted")
 tone_ = "muted" if sc.scope else {"Add": "green", "Exi": "red"}.get(dec["action"][:3], "amber")
-trust = pill("○ Not rated: sector analysis", "muted") if sc.scope else pill(
+trust = (pill(f"◐ Experimental earnings quality {QA['score']:.0f}", "muted") if QA and QA["score"] is not None else
+         pill("○ Not rated: sector analysis", "muted")) if sc.scope else pill(
     f"{'✓' if tone_ == 'green' else '▲' if tone_ == 'red' else '●'} Earnings Trust Score {f_(ets_d['ets'])} · {dec['action']}", tone_)
 st.markdown(
     f"<div class='co'><div class='co-id'><div class='mono'>{U.symbol_of(tk)[:3]}</div><div><div class='co-n'>{sc.name}</div>"
@@ -743,26 +888,11 @@ for c_ in U.data_checks(sc, an):
     st.warning(c_)
 
 
-def spark(vals):
-    v_ = [x for x in vals if x is not None]
-    if len(v_) < 2:
-        return ""
-    lo_, hi_ = min(v_), max(v_)
-    xy = [(i * 46 / (len(v_) - 1) + 4, 25 - (x - lo_) / ((hi_ - lo_) or 1) * 20) for i, x in enumerate(v_)]
-    pts_ = " ".join(f"{a:.1f},{b:.1f}" for a, b in xy)
-    return (f"<svg width='54' height='30'><polyline points='{pts_}' fill='none' stroke='{K['claret']}' stroke-width='2'/>"
-            f"<circle cx='{xy[-1][0]:.1f}' cy='{xy[-1][1]:.1f}' r='3' fill='{K['claret']}'/></svg>")
-
-
-def kpi_strip(cells):
-    """cells: (label, value, sub html, sparkline values)"""
-    st.markdown(f"<div class='kpis' style='--n:{len(cells)}'>" + "".join(
-        f"<div class='kpi'><div class='kpi-label'>{l_}</div><div class='kpi-v'>{v_}</div><div class='kpi-s'>{s_ or '&nbsp;'}</div>{spark(sp_)}</div>"
-        for l_, v_, s_, sp_ in cells) + "</div>", unsafe_allow_html=True)
-
-
+RATIOS = RT.table(sc, an, fy)
+ratio = {r_["id"]: r_ for _, r_ in RATIOS.iterrows()}
 SCORE = SE.scorecard(tk, std, analyses, SECTOR, fy)
 SCORE = SCORE[SCORE["value"].notna()] if len(SCORE) else pd.DataFrame(columns=["id", "role", "value", "name", "show", "vs_peers"])
+REG = Q.regulatory(SECTOR["id"], dict(zip(SCORE["id"], SCORE["value"]))) if SECTOR["financial"] else []
 SFLAGS = SE.flags(sc, an, SECTOR, fy)
 SMODELS = SE.models(sc, an, SECTOR, fy)
 s_hit, s_tested = [f for f in SFLAGS if f["state"]], [f for f in SFLAGS if f["state"] is not None]
@@ -829,20 +959,30 @@ if page == "Overview":
     asc = sorted(an["years"], key=lambda s: int(s[2:]))
     cells = []
     if SECTOR["financial"]:
-        for mid_ in ("roe", "roa", "loan_growth", "debt_to_equity"):
-            row_ = SCORE[SCORE["id"] == mid_]
-            if len(row_):
-                w_ = row_.iloc[0]
-                cells.append((w_["name"], w_["show"], f"{w_['show_prior']} a year ago · peers {w_['show_median']}", []))
-        for k_, l_ in (("pe", "P/E"), ("pb", "P/B"), ("div_yield", "Dividend yield")):
-            cells.append((l_, fmt(an["latest"].get(k_)), "on the delayed price" if px_ else "needs a price", []))
+        have_ = {w_["id"]: w_ for _, w_ in SCORE.iterrows()}
+        for mid_ in ("gnpa_ratio", "nim", "crar", "casa_ratio", "solvency_ratio_ins", "persistency_13m", "roe", "roa", "loan_growth", "cost_to_income", "credit_cost",
+                     "premium_growth", "debt_to_equity"):
+            if mid_ in have_:
+                w_ = have_[mid_]
+                sub_ = [f"{w_['show_prior']} a year ago" if w_["show_prior"] not in ("-", "–") else "", f"peers {w_['show_median']}" if w_["show_median"] not in ("-", "–") else ""]
+                cells.append((w_["name"], w_["show"], " · ".join(x_ for x_ in sub_ if x_), []))
         cells = cells[:6]
     else:
         for mid_, l_, hi_ in (("rev_growth", "Revenue growth", True), ("cce", "CFO / EBITDA", True),
                               ("cfo_pat_3y", "CFO / PAT, 3 years", True), ("dso", "Debtor days", False), ("roic", "ROIC", True)):
-            cells.append((l_, fmt(res.get(mid_)), delta_html(mid_, hi_),
-                          [an["years"][y][mid_].value for y in asc if mid_ in an["years"][y]]))
-        cells.append(("P/E", fmt(an["latest"].get("pe")), f"Cash-Verified {fmt(an['latest'].get('cv_pe'))}", []))
+            alt = {"cfo_pat_3y": ("cfo_pat", "CFO / PAT, this year"), "roic": ("roe", "ROE")}.get(mid_)
+            if ratio[mid_]["status"] != RT.OK and alt and ratio[alt[0]]["status"] == RT.OK:      # show the closest ratio that can be computed
+                cells.append((alt[1], ratio[alt[0]]["show"], f"{ratio[alt[0]]['show_prior']} a year ago" if ratio[alt[0]]["prior"] is not None else "", []))
+            elif ratio[mid_]["status"] != RT.OK:
+                cells.append((l_, "–", ratio[mid_]["status"], []))
+            else:
+                cells.append((l_, fmt(res.get(mid_)), delta_html(mid_, hi_), [an["years"][y][mid_].value for y in asc if mid_ in an["years"][y]]))
+        if ratio["pe"]["status"] == RT.OK:
+            cells.append(("P/E", ratio["pe"]["show"], f"Cash-Verified {ratio['cv_pe']['show']}" + (f" · at {mkt['valued_at']}" if mkt.get("valued_at") else ""), []))
+        elif ratio["pe"]["status"] == RT.NM:
+            cells.append(("P/E", "n.m.", "loss-making", []))
+        else:
+            cells.append(("Debt / equity", ratio["de"]["show"], f"{ratio['de']['show_prior']} a year ago" if ratio["de"]["prior"] is not None else ratio["de"]["status"], []))
     kpi_strip(cells)
     # ---------------- At a glance: the brief's five questions ----------------
     g = st.columns(5, gap="small")
@@ -856,7 +996,11 @@ if page == "Overview":
     perf = []
     for mid_, lab_, hi_ in (("rev_growth", "Revenue", True), ("cfo_pat_3y", "CFO/PAT", True), ("roic", "ROIC", True)):
         r_ = res.get(mid_)
+        if r_ is None or r_.value is None:
+            continue
         perf.append(f"{lab_} <b>{fmt(r_)}</b> {delta_html(mid_, hi_).split('<span class')[0] if delta_html(mid_, hi_) else ''}")
+    if len(perf) < 3:
+        perf += [f"{l_} <b>{ratio[m_]['show']}</b>" for m_, l_ in (("pat_margin", "PAT margin"), ("roe", "ROE"), ("cfo_pat", "CFO/PAT")) if ratio[m_]["status"] == RT.OK][:3 - len(perf)]
     if SECTOR["financial"]:
         perf = [f"{w_['name']} <b>{w_['show']}</b>" for _, w_ in SCORE[SCORE["id"].isin(["roe", "roa", "loan_growth", "debt_to_equity"])].iterrows()]
         perf = perf or [f"EPS growth <b>{fmt(an['latest'].get('eps_cagr'))}</b>"]
@@ -875,7 +1019,7 @@ if page == "Overview":
     g_items.append(("3 · Risks & opportunities", f"{risk}<br><span class='small'>Opportunity:</span> {opp}"))
     todo_ = [c_[2] for c_ in checklist]
     if SECTOR["financial"]:
-        todo_ = [f"{k_['KPI']}: not in free data" for k_ in SE.manual_checks(SECTOR, set())[1][:3]] or todo_
+        todo_ = [f"{k_['KPI']}: read the filing" for k_ in SE.manual_checks(SECTOR, set())[1] if k_["KPI"] not in set(SCORE["name"])][:3] or todo_
     g_items.append(("4 · Investigate first", "<br>".join(f"• {c_}" for c_ in todo_[:2]) or chip("nothing flagged", K["green"])))
     g_items.append(("5 · What should I do?",
                     f"<span class='verdict-action' style='color:{action_color(dec['action'])};font-size:1.25rem'>{dec['action']}</span>"
@@ -959,6 +1103,20 @@ if page == "Overview":
                          f"<div style='background:{K['grid']};border-radius:4px;height:8px'>"
                          f"<div style='width:{w}%;background:{col};height:8px;border-radius:4px'></div></div>")
             st.markdown(html + "</div>", unsafe_allow_html=True)
+        if QA:
+            good_, poor_ = Q.findings(sc, an, QA)
+            st.markdown("<div style='height:10px'></div><div class='card' style='height:auto'><div class='kpi-label'>Earnings quality, experimental</div>"
+                        + (f"<div class='verdict-action'>{QA['score']:.0f} <span class='small'>of 100 · range {QA['low']:.0f} to {QA['high']:.0f}</span></div>" if QA["score"] is not None
+                           else "<div class='verdict-action'>No score</div>")
+                        + f"<div class='small'>Confidence: {QA['confidence']}. {QA['why']}</div>"
+                        + "".join(f"<div style='font-size:0.86rem;margin:3px 0'>{pill('✓', 'green')} {x_}</div>" for x_ in good_)
+                        + "".join(f"<div style='font-size:0.86rem;margin:3px 0'>{pill('▲', 'amber')} {x_}</div>" for x_ in poor_)
+                        + "<div class='small' style='margin-top:6px'>The course tests that suit this sector. Not a buy or sell call.</div></div>", unsafe_allow_html=True)
+        if REG:
+            st.markdown("<div style='height:10px'></div><div class='card' style='height:auto'><div class='kpi-label'>Regulator's minimums (beyond course)</div>" + "".join(
+                "<div style='font-size:0.86rem;margin:5px 0'>" + {True: pill("✓ Met", "green"), False: pill("▲ Not met", "red"), None: pill("Not loaded", "muted")}[x_["state"]]
+                + f" {x_['name']}" + (f" {x_['value']:.2%}" if x_["value"] is not None else "") + f"<br><span class='small'>{x_['source']}</span></div>" for x_ in REG) + "</div>",
+                unsafe_allow_html=True)
         if sc.scope:
             st.markdown("<div style='height:10px'></div><div class='card'><div class='kpi-label'>Sector red-flag screen</div>"
                         + (f"<div class='verdict-action'>{len(s_hit)} of {len(s_tested)} flagged</div>" if s_tested else
@@ -1002,8 +1160,14 @@ if page == "Market data":
         if mkt.get("high_52w"):
             stats.append({"statistic": "52-week range (closes)", "value": f"₹{mkt['low_52w']:,.0f} to ₹{mkt['high_52w']:,.0f}"})
         for k_ in ("pe", "cv_pe", "pb", "ev_ebitda", "pocf", "peg", "div_yield", "eps"):
-            if an["latest"].get(k_) is not None:
-                stats.append({"statistic": an["latest"][k_].name, "value": fmt(an["latest"][k_])})
+            if k_ in ratio and ratio[k_]["status"] in (RT.OK, RT.NM):
+                stats.append({"statistic": ratio[k_]["name"], "value": ratio[k_]["show"] if ratio[k_]["status"] == RT.OK else "not meaningful"})
+        stats = [x_ for x_ in stats if x_["value"] not in ("-", "–")]
+        if sc.market.get("price_live"):
+            stats.insert(0, {"statistic": "Share price", "value": f"₹{sc.market['price_live']:,.2f}"})
+        y_sh = next((y_ for y_ in sc.years if not math.isnan(sc.v("shares", y_))), None)
+        if y_sh:
+            stats.append({"statistic": f"Shares ({y_sh})", "value": f"{sc.v('shares', y_sh) / 1e7:,.2f} crore"})
         show_df(pd.DataFrame(stats))
         st.caption(f"Multiples use {an['fy']} statements and "
                    + ("the price you entered." if mkt.get("price_manual") else "the delayed price." if px_ else
@@ -1029,7 +1193,23 @@ if page == "Data sources":
 # FINANCIAL ANALYSIS
 # ===========================================================================
 if page == "Financial analysis":
-    t_s, t_i, t_b, t_c = st.tabs(["Sector scorecard", "Income statement", "Balance sheet", "Cash flow"])
+    t_k, t_s, t_i, t_b, t_c = st.tabs(["Key ratios", "Sector scorecard", "Income statement", "Balance sheet", "Cash flow"])
+    with t_k:
+        n_ = RT.counts(RATIOS)
+        st.caption(f"{n_['computed']} of {n_['total']} ratios computed for {fy}"
+                   + (f"; {n_['price']} need a share price" if n_["price"] else "") + (f"; {n_['na']} do not apply to this sector" if n_["na"] else "")
+                   + (f". Valuation uses the market value at {mkt['valued_at']}." if mkt.get("valued_at") else "."))
+        ok_ = RATIOS[RATIOS["status"] == RT.OK]
+        kc_ = st.columns(2, gap="medium")
+        for i_, (grp_, _) in enumerate([g_ for g_ in RT.ORDER if (ok_["group"] == g_[0]).any()]):
+            with kc_[i_ % 2]:
+                st.markdown(f"**{grp_}**")
+                sub_ = ok_[ok_["group"] == grp_]
+                show_df(pd.DataFrame({"ratio": sub_["name"], fy: sub_["show"], "year before": sub_["show_prior"], "formula": sub_["formula"]}))
+        gap_ = RATIOS[RATIOS["status"] != RT.OK]
+        if len(gap_):
+            with st.expander(f"{len(gap_)} ratios without a number, and why"):
+                show_df(pd.DataFrame({"ratio": gap_["name"], "reason": gap_["status"], "detail": gap_["why"]}))
     with t_s:
         st.caption(f"{SECTOR['name']}. Classified by {SECTOR['how']} (confidence: {SECTOR['confidence']}). {len(SCORE)} metrics computed for {fy}. "
                    "Course formulas are used where the course defines the ratio; the rest follow the registry and are beyond course.")
@@ -1041,7 +1221,7 @@ if page == "Financial analysis":
                                       "prior year": sub_["show_prior"], "peer median": sub_["show_median"],
                                       "against peers": sub_["vs_peers"].map(VS).fillna("-"), "formula": sub_["formula"],
                                       "inputs and source": sub_["inputs"]}))
-        kpi_need = SE.manual_checks(SECTOR, set())[1]
+        kpi_need = [k_ for k_ in SE.manual_checks(SECTOR, set())[1] if k_["KPI"] not in set(SCORE["name"])]
         if kpi_need:
             with st.expander(f"{len(kpi_need)} sector KPIs that free data does not carry (DATA NEEDED)"):
                 show_df(pd.DataFrame(kpi_need))
@@ -1059,7 +1239,8 @@ if page == "Financial analysis":
                 if any(x is not None for x in v_):
                     fc.add_trace(go.Bar(x=ys_, y=v_, name=S.LABEL[k_], marker=dict(color=c_, cornerradius=4),
                                         hovertemplate="%{x}: ₹%{y:,.0f} cr<extra></extra>"))
-            show_fig(base_layout(fc, h=280, barmode="group", bargap=0.4, legend=dict(orientation="h", y=-0.14, x=0),
+            if fc.data:
+                show_fig(base_layout(fc, h=280, barmode="group", bargap=0.4, legend=dict(orientation="h", y=-0.14, x=0),
                                  margin=dict(l=8, r=8, t=8, b=8)), key=f"st_{chart[0]}")
             have = [f for f in flds if any(not math.isnan(sc.v(f, y)) for y in sc.years)]
             show_df(pd.DataFrame([{"₹ crore": S.LABEL[f], **{y: ("-" if math.isnan(sc.v(f, y)) else f"{sc.v(f, y):,.0f}")
@@ -1171,6 +1352,7 @@ if page == "Forensic analysis":
                         f"<div class='kpi-value' style='font-size:1.4rem'>{m_['text']}</div>{pill(m_['zone'], m_['tone'])}{extra_}</div>",
                         unsafe_allow_html=True)
     rf_m, kpi_m = SE.manual_checks(SECTOR, {f["id"] for f in SFLAGS})
+    kpi_m = [k_ for k_ in kpi_m if k_["KPI"] not in set(SCORE["name"])]
     if rf_m or kpi_m:
         with st.expander(f"Checks to do by hand for {SECTOR['name']} ({len(rf_m)} red flags, {len(kpi_m)} KPIs need filings)"):
             for t_ in (rf_m, kpi_m):
@@ -1188,7 +1370,9 @@ if page == "Forensic analysis":
 # ===========================================================================
 # PEERS
 # ===========================================================================
-if page == "Peer comparison":
+if page == "Peer comparison" and len([t_ for t_ in TICKERS if "latest" in analyses[t_]]) < 2:
+    note(f"<b>No peer with accounts yet.</b> {escape(peer_how).capitalize()}. Pick peers under Year and peers, or open Data sources to add a company.")
+elif page == "Peer comparison":
     # ---------------- Peer comparison ----------------
     st.markdown("##### Peers on the decision metrics")
     p1, p2 = st.columns([1.2, 1], gap="medium")
@@ -1205,10 +1389,14 @@ if page == "Peer comparison":
         if sc.scope:
             v_ = [(t.split(".")[0], t == tk, analyses[t]["latest"]["pe"].value) for t in TICKERS if "latest" in analyses[t]]
             v_ = [x_ for x_ in v_ if x_[2] is not None]
-            f3 = go.Figure(go.Bar(x=[x_[0] for x_ in v_], y=[x_[2] for x_ in v_], text=[f"{x_[2]:.1f}x" for x_ in v_],
-                                  textposition="outside", cliponaxis=False, hovertemplate="%{x}: %{y:.1f}x<extra></extra>",
+            p3_t, p3_s = ("P/E on the delayed price" if C.ALLOW_YAHOO else "P/E"), "x"
+            if len(v_) < 2 and not SECTOR["financial"]:      # without prices compare margins instead of an empty chart
+                v_ = [(t.split(".")[0], t == tk, 100 * RT.table(std[t], analyses[t], analyses[t]["fy"]).set_index("id")["value"].get("pat_margin")) for t in TICKERS if "latest" in analyses[t]]
+                p3_t, p3_s = "PAT margin", "%"
+            f3 = go.Figure(go.Bar(x=[x_[0] for x_ in v_], y=[x_[2] for x_ in v_], text=[f"{x_[2]:.1f}{p3_s}" for x_ in v_],
+                                  textposition="outside", cliponaxis=False, hovertemplate="%{x}: %{y:.1f}" + p3_s + "<extra></extra>",
                                   marker=dict(color=[K["claret"] if x_[1] else K["peer"] for x_ in v_], cornerradius=4)))
-            show_fig(base_layout(f3, h=300, title=dict(text="P/E on the delayed price" if C.ALLOW_YAHOO else "P/E", font=dict(size=13)), showlegend=False), key="quad")
+            show_fig(base_layout(f3, h=300, title=dict(text=p3_t, font=dict(size=13)), showlegend=False), key="quad")
         else:
             q = pdf.dropna(subset=["ETS"])
             f3 = go.Figure()
@@ -1269,6 +1457,15 @@ if page == "Peer comparison":
                              "P/E": g_(t_, "pe"), "P/B": g_(t_, "pb"), "EV/EBITDA": g_(t_, "ev_ebitda"), "Revenue growth": g_(t_, "rev_growth"),
                              "ROIC": g_(t_, "roic"), "CFO/PAT 3y": g_(t_, "cfo_pat_3y"), "Sloan": g_(t_, "sloan")}
                             for t_ in TICKERS if "latest" in analyses[t_]])
+        if not SECTOR["financial"]:
+            rt_ = {t_: {x_["id"]: x_ for _, x_ in RT.table(std[t_], analyses[t_], analyses[t_]["fy"]).iterrows()} for t_ in TICKERS if "latest" in analyses[t_]}
+            for m_, l_ in (("ebitda_margin", "EBITDA margin"), ("pat_margin", "PAT margin"), ("roe", "ROE"), ("cfo_pat", "CFO/PAT"), ("de", "Debt/equity"), ("icov", "Interest cover")):
+                tbl[l_] = [rt_[t_][m_]["show"] for t_ in rt_]
+            qs_ = {t_: Q.assess(std[t_], analyses[t_]) for t_ in rt_}
+            tbl["Quality (exp.)"] = [f"{qs_[t_]['score']:.0f}" if qs_[t_] and qs_[t_]["score"] is not None else "–" for t_ in rt_]
+            for m_, l_ in (("m_score", "Beneish M"), ("f_score", "Piotroski F")):
+                tbl[l_] = [fmt(analyses[t_]["latest"].get(m_)) for t_ in rt_]
+            tbl = tbl[[c_ for c_ in tbl.columns if c_ in ("company", "FY") or not tbl[c_].isin(["–", "-", "N/A"]).all()]]
         if SECTOR["financial"]:
             tbl = tbl.drop(columns=["EV/EBITDA", "Revenue growth", "ROIC", "CFO/PAT 3y", "Sloan"])
             for k_, l_ in (("roe", "Return on equity"), ("roa", "Return on assets"), ("loan_growth", "Loan growth"), ("debt_to_equity", "Debt / equity")):
@@ -1343,13 +1540,16 @@ if page == "AI analyst":
                                             "What should I verify next?")):
             if col_.button(q_, disabled=not api_key, width="stretch", key=f"sug_{q_}"):
                 asked = q_
-        hist_c = st.session_state.setdefault(f"chat_{SEL}", [])
+        DATA_V = (SEL, st.session_state.get("own_data_n", 0))       # answers belong to one company, peer set and version of the data
+        hist_c = st.session_state.setdefault(f"chat_{DATA_V}", [])
         with st.form("ask_form", clear_on_submit=True, border=False):
             fq, fb_ = st.columns([6, 1], vertical_alignment="bottom")
             q = fq.text_input("Question", placeholder=f"Ask about {sc.name}", label_visibility="collapsed", key="ask_q")
             if fb_.form_submit_button("Ask", type="primary", disabled=not api_key, width="stretch") and q:
                 asked = q
-        if asked:
+        if asked and (why_ := ai_budget()):
+            st.warning(why_)
+        elif asked:
             with st.spinner("Answering from the JSON..."):
                 hist_c.append({**AI.answer_question(asked, pack, api_key, model), "question": asked})
         for qa in reversed(hist_c):
@@ -1366,7 +1566,7 @@ if page == "AI analyst":
                 if qa.get("cache_hit"):
                     st.caption(f"From cache (first answered {qa.get('cached_at')}); no API call, no quota used.")
         if not hist_c:
-            st.caption("No questions yet." if api_key else f"Add {key_name} to .streamlit/secrets.toml to use the analyst.")
+            st.caption("No questions yet." if api_key else f"The AI needs a key. Owner: add {key_name} to the app's secrets.")
     with t_m:
         st.markdown("### Analyst memo")
         if not api_key:
@@ -1380,7 +1580,10 @@ if page == "AI analyst":
                       if C.AI_PROVIDER == "gemini" else ""))
         if st.button("Write memo", disabled=not api_key, type="primary"):
             with st.spinner("Writing memo from the computed metrics..."):
-                st.session_state[f"memo_{SEL}"] = AI.write_memo(pack, api_key, model)
+                if why_ := ai_budget():
+                    st.warning(why_)
+                else:
+                    st.session_state[f"memo_{SEL}"] = AI.write_memo(pack, api_key, model)
         rec = st.session_state.get(f"memo_{SEL}")
         if rec:
             if rec.get("error"):
@@ -1458,7 +1661,10 @@ if page == "AI analyst":
             st.caption(f"Source: [{fl[pick]['url'].rsplit('/', 1)[-1]}]({fl[pick]['url']})")
             if st.button("Read auditor's report", disabled=not api_key, key=f"read_{tk}"):
                 with st.spinner("Downloading the PDF and reading the auditor's report..."):
-                    st.session_state[f"filing_{tk}_{pick}"] = AI.read_filing(fl[pick], api_key, model)
+                    if why_ := ai_budget():
+                        st.warning(why_)
+                    else:
+                        st.session_state[f"filing_{tk}_{pick}"] = AI.read_filing(fl[pick], api_key, model)
             fr = st.session_state.get(f"filing_{tk}_{pick}")
             if fr:
                 if fr.get("error"):
@@ -1545,6 +1751,13 @@ if page == "Export centre":
             extras["Sector_metrics"] = sm_[["id", "name", "role", "status", "value", "prior", "peer_median", "n_peers", "vs_peers", "formula",
                                             "basis", "inputs", "reason"]]
         extras["Sector_models"] = pd.DataFrame(SE.models(sc, an, SECTOR))
+        rx_ = RT.table(sc, an, an["fy"])
+        extras["Key_ratios"] = rx_[["group", "name", "value", "prior", "unit", "status", "why", "formula", "basis"]]
+        qx_ = Q.assess(sc, an)
+        if qx_ and qx_["score"] is not None:
+            extras["Quality_experimental"] = pd.DataFrame([{"item": "score", "value": qx_["score"]}, {"item": "range low", "value": qx_["low"]}, {"item": "range high", "value": qx_["high"]},
+                                                           {"item": "coverage", "value": qx_["coverage"]}, {"item": "confidence", "value": qx_["confidence"]}]
+                                                          + [{"item": f"pillar {p_} {d_['name']}", "value": d_["score"]} for p_, d_ in qx_["pillars"].items()])
         if SFLAGS:
             extras["Sector_flags"] = pd.DataFrame(SE.flags(sc, an, SECTOR))
         path = export_workbook(uni, all_std, all_an, extras=extras, focal=tk, peers=TICKERS[1:], peer_how=peer_how)

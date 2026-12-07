@@ -668,6 +668,13 @@ def _from_filing(ticker: str, pulls: dict, filing: dict) -> StdCompany:
     sc.raw.update(data_kind=kind, info={**((pulls.get("yf_info") or {}).get("payload") or {}), "longName": sc.name})
     if meta:
         sc.raw["info"].update(sector=meta["sector"], industry=meta["industry"], classified_by="SEC filing")
+    if ticker in C.FILING_SECTORS:
+        sc.raw["info"]["sector_id"] = C.FILING_SECTORS[ticker]
+    if filing.get("filled"):
+        sc.notes.append(filing["filled"])
+    bases = sorted(set(df["basis"]) - {"consolidated", "as uploaded", ""})
+    if bases:
+        sc.currency_note = f"Accounts shown are for the {' / '.join(bases)} only, not the group: its reported ratios are on that basis."
     sc.pulls_meta = {k: {x: p.get(x) for x in ("source", "endpoint", "status", "fetched_at", "stale_since", "error")} for k, p in pulls.items()}
     stds = sorted(set(df["accounting_standard"]))
     fx = df["note"].str.contains("ECB reference rates").any()

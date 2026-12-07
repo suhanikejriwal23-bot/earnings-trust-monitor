@@ -31,6 +31,7 @@ import numpy as np
 import pandas as pd
 
 import config as C
+from standardise import LABEL as S_LABEL
 import data_fetch as D
 import metrics as M
 import scores as SC
@@ -261,6 +262,13 @@ def build_pack(sc, an, analyses, anomalies, universe=None, std=None) -> dict:
                    if sc.market.get("valued_at") else "delayed quote, not real time" if sc.market.get("price_live") else "no price available"},
         "statements_source": {"kind": sc.raw.get("data_kind", "auto"), "latest_year_end": str(sc.fy_end.get(fy, ""))[:10]},
     }
+    if sc.pulls_meta.get("filing"):          # where the main figures come from, so answers can cite the document
+        pack["sources"] = {S_LABEL[f]: {"rs_crore": _r(sc.v(f, fy)), "from": sc.src(f, fy)[:220]} for f in ("revenue", "net_income", "cfo", "total_assets", "total_debt", "receivables")
+                           if sc.v(f, fy) == sc.v(f, fy)}
+    import ratios as RT
+    rt = RT.table(sc, an, fy)
+    pack["key_ratios"] = {r["name"]: r["show"] if r["status"] == RT.OK else f"not available: {r['status']}" for _, r in rt.iterrows()}
+    pack["not_available"] = sorted({f"{r['name']} ({r['status']})" for _, r in rt.iterrows() if r["status"] != RT.OK})
     import universe as U
     checks = U.data_checks(sc, an)
     if checks:
@@ -392,6 +400,8 @@ Use ONLY the JSON the user sends. No outside knowledge.
 If the JSON does not contain what is needed, reply exactly:
 "Not in the data: <what is missing>. DATA NEEDED: <item and where to find it>."
 Every number you write must appear in the JSON (prefer the "display" strings). Do not compute new numbers.
+If a ratio is listed under "not_available", say why it is not available; never estimate it.
+When you use a figure listed under "sources", name its document and page.
 Cite metric ids or alert ids in brackets. Maximum 150 words. Plain English, short sentences."""
 
 

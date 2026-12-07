@@ -44,6 +44,9 @@ def resolve(ticker: str, info: dict, sc=None) -> dict:
     if ticker in C.SECTOR_OVERRIDES:
         sid, how = C.SECTOR_OVERRIDES[ticker]
         return {"id": sid, "name": R[sid]["name"], "confidence": "analyst override", "how": how, "financial": R[sid]["is_financial"]}
+    if info.get("sector_id") in R:
+        sid = info["sector_id"]
+        return {"id": sid, "name": R[sid]["name"], "confidence": "high", "how": "assigned from the company's main business", "financial": R[sid]["is_financial"]}
     sector, ind = info.get("sector"), (info.get("industry") or "").replace("—", " - ")
     who = info.get("classified_by", "Yahoo")
     sid = C.YAHOO_SECTOR_MAP.get(ind)
@@ -209,6 +212,13 @@ def inputs_for(sc, fy: str) -> tuple[dict, dict]:
                 if any(x is not None for x in v):
                     data[iid], src[iid] = v, f"yfinance.{S.ATTR[k]}['{lab}']"
                     break
+    other = (sc.nse or {}).get("manual_other") or {}          # extra lines from filings, e.g. deposits, advances, employee cost
+    for iid in registry()["inputs"]:
+        if iid not in data:
+            v = [(other.get(y, {}).get(iid) or {}).get("value") for y in yrs]
+            v = [None if x is None or pd.isna(x) else x for x in v]
+            if any(x is not None for x in v):
+                data[iid], src[iid] = v, next(other[y][iid]["source"] for y in yrs if iid in other.get(y, {}))
     px = sc.market.get("price_fy_end", {})
     data["share_price_fye"] = [px.get(y) for y in yrs]
     data["shares_outstanding"] = [None if pd.isna(sc.v("shares", y)) else sc.v("shares", y) / C.RUPEES_PER_CRORE for y in yrs]
@@ -251,7 +261,7 @@ def show(mid: str, v) -> str:
         return f"Rs {v:,.0f} cr"
     if u == "days":
         return f"{v:.0f} days"
-    return f"{100 * v:.1f}%"
+    return f"{100 * v:.2f}%" if mid in ("gnpa_ratio", "nnpa_ratio", "nim", "slippage_ratio", "credit_cost", "roa", "gs3_ratio") else f"{100 * v:.1f}%"
 
 
 def values(sc, an: dict, sec: dict, fy: str | None = None) -> dict:
@@ -259,9 +269,19 @@ def values(sc, an: dict, sec: dict, fy: str | None = None) -> dict:
     fy = fy or an["fy"]
     data, src = inputs_for(sc, fy)
     years, out = an["years"], {}
+    kpi = (sc.nse or {}).get("manual_other") or {}
+    filed = sc.raw.get("data_kind") in ("filed", "upload", "auto") and bool(sc.pulls_meta.get("filing"))
+    skip = SKIP - {"employee_cost_ratio", "premium_growth"} if filed else SKIP      # those two are left out only because Yahoo's lines are unreliable
     for mid, m in registry()["metrics"].items():
         code = metric_code(mid, sec)
-        if code == "not_applicable" or mid in SKIP or (not m["expression"] and mid not in COURSE):
+        k_, p_ = f"kpi.{mid}", sc.prior(fy)
+        if k_ in kpi.get(fy, {}) and code != "not_applicable":
+            d = kpi[fy][k_]
+            out[mid] = {"id": mid, "name": m["name"], "category": m["category"], "role": code, "value": d["value"],
+                        "prior": (kpi.get(p_, {}).get(k_) or {}).get("value") if p_ else None, "status": "reported", "reason": "",
+                        "direction": m["direction"], "formula": m["formula_text"], "basis": "reported by the company", "inputs": d["source"]}
+            continue
+        if code == "not_applicable" or mid in skip or (not m["expression"] and mid not in COURSE):
             continue
         if mid in COURSE and not sec["financial"]:
             r, p = years[fy].get(COURSE[mid]), sc.prior(fy)

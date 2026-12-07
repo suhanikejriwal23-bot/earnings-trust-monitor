@@ -13,8 +13,12 @@ choices that the report must disclose.
 """
 
 import os
+import sys
 import tempfile
 from pathlib import Path
+
+# Which version of the code is in memory (app.py compares it with the files on disk and reloads after an update)
+sys._etm_sig = tuple(sorted((f.name, f.stat().st_mtime_ns) for f in Path(__file__).resolve().parent.glob("*.py")))
 
 # ---------------------------------------------------------------------------
 # Universe
@@ -73,6 +77,18 @@ UPLOAD_MAX_MB = 2
 SEC_USER_AGENT = f"EarningsTrustMonitor/1.0 ({os.environ.get('ETM_SEC_CONTACT') or 'academic research app'})"
 SEC_TTL_HOURS, SEC_YEARS = 24, 5
 ECB_URL = "https://data-api.ecb.europa.eu/service/data/EXR/D.USD+INR.EUR.SP00.A?startPeriod=2018-01-01&format=csvdata"
+PDF_MAX_MB, PDF_MAX_PAGES = 60, 800         # a visitor's annual report
+PRICE_FILE_MAX_MB = 12                     # a visitor's price file (one row per company)
+AI_SESSION_LIMIT, AI_DAILY_LIMIT = 15, 120  # AI requests per visitor session, and for the whole app per day (protects the free quota)
+# Sector of companies whose accounts are stored (registry ids; assigned by us from what the company does)
+FILING_SECTORS = {
+    "RELIANCE.NS": "oil_gas", "ONGC.NS": "oil_gas", "TCS.NS": "it_services", "WIPRO.NS": "it_services", "INFY.NS": "it_services", "MARUTI.NS": "automobile",
+    "TATASTEEL.NS": "metals_mining", "JSWSTEEL.NS": "metals_mining", "HINDALCO.NS": "metals_mining", "CIPLA.NS": "pharma", "SUNPHARMA.NS": "pharma",
+    "DRREDDY.NS": "pharma", "ITC.NS": "fmcg", "DABUR.NS": "fmcg", "BRITANNIA.NS": "fmcg", "BHARTIARTL.NS": "telecom", "IDEA.NS": "telecom",
+    "POWERGRID.NS": "power_utilities", "DLF.NS": "real_estate", "ULTRACEMCO.NS": "cement", "HDFCBANK.NS": "banking", "ICICIBANK.NS": "banking",
+    "SBIN.NS": "banking", "AXISBANK.NS": "banking", "BAJFINANCE.NS": "nbfc", "HDFCLIFE.NS": "insurance",
+    "KAYNES.NS": "electronics_mfg", "DIXON.NS": "electronics_mfg", "SYRMA.NS": "electronics_mfg", "AMBER.NS": "electronics_mfg", "AVALON.NS": "electronics_mfg",
+}
 SEC_FILERS = {                             # NSE companies that file a US Form 20-F with XBRL; sector labels are ours
     "INFY.NS": {"cik": 1067491, "name": "Infosys Limited", "sector": "Technology", "industry": "Information Technology Services"},
     "WIPRO.NS": {"cik": 1123799, "name": "Wipro Limited", "sector": "Technology", "industry": "Information Technology Services"},

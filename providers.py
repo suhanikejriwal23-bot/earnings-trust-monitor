@@ -85,9 +85,13 @@ IFRS = {
     "shares": ["NumberOfSharesOutstanding", "NumberOfSharesIssuedAndFullyPaid", "NumberOfSharesIssued",
                "EntityCommonStockSharesOutstanding"],
     "cfo": ["CashFlowsFromUsedInOperatingActivities"], "cfi": ["CashFlowsFromUsedInInvestingActivities"],
-    "cff": ["CashFlowsFromUsedInFinancingActivities"], "capex": ["PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"],
+    "cff": ["CashFlowsFromUsedInFinancingActivities"],
+    "capex": ["PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
+              "PurchaseOfPropertyPlantAndEquipmentIntangibleAssetsOtherThanGoodwillInvestmentPropertyAndOtherNoncurrentAssets"],
     "dividends": ["DividendsPaidClassifiedAsFinancingActivities", "DividendsPaid"],
     "debt_repaid": ["RepaymentsOfBorrowingsClassifiedAsFinancingActivities"],
+    "lease_liabilities": ["LeaseLiabilities", ("CurrentLeaseLiabilities", "NoncurrentLeaseLiabilities")], "goodwill": ["Goodwill"],
+    "employee_cost": ["EmployeeBenefitsExpense"],
 }
 US_GAAP = {
     "revenue": ["Revenues"], "pbt": ["IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
@@ -159,11 +163,16 @@ def sec_facts_to_long(ticker: str, facts: dict, rates: pd.Series | None = None) 
                              "accounting_standard": "IFRS" if tax == "ifrs-full" else "US GAAP",
                              "source_document": f"SEC Form 20-F {got[0][1]} (filed {got[0][2]})", "page": f"XBRL {' + '.join(parts)}", "note": note})
                 break
+    for end in ends:                 # a company with no borrowings tag at all: its debt is its lease liabilities
+        fy = S.fy_label(end)
+        mine = {r["field"]: r for r in rows if r["fiscal_year"] == fy}
+        if not {"lt_debt", "current_debt", "total_debt"} & set(mine) and "lease_liabilities" in mine:
+            rows.append({**mine["lease_liabilities"], "field": "total_debt", "note": "No borrowings reported: lease liabilities only. " + mine["lease_liabilities"]["note"]})
     return pd.DataFrame(rows, columns=COLUMNS)
 
 
 BALANCE = {"total_assets", "current_assets", "receivables", "inventory", "cash", "st_investments", "net_ppe", "securities", "current_liab",
-           "payables", "lt_debt", "current_debt", "total_liab", "total_equity_gross", "equity", "capital_stock", "retained"}
+           "payables", "lt_debt", "current_debt", "total_liab", "total_equity_gross", "equity", "capital_stock", "retained", "lease_liabilities", "goodwill"}
 
 
 def sec_filing(ticker: str, refresh: bool = False) -> dict | None:
@@ -189,16 +198,36 @@ def sec_filing(ticker: str, refresh: bool = False) -> dict | None:
 
 def filing_for(ticker: str, refresh: bool = False) -> dict:
     """Permitted statements for a company when Yahoo is off or failed: {"filing": record} or {}."""
-    rec = sec_filing(ticker, refresh)
-    if rec is None or rec["payload"] is None:
-        rec = stored_filing(ticker) or rec
-    return {"filing": rec} if rec is not None else {}
+    sec, own = sec_filing(ticker, refresh), stored_filing(ticker)
+    if sec is not None and sec["payload"] is None:
+        return {"filing": own or sec}
+    if sec is None or own is None:
+        rec = own or sec
+        return {"filing": rec} if rec is not None else {}
+    last = lambda r: max(r["payload"]["fiscal_year"], key=lambda y: int(y[2:]))  # noqa: E731
+    first, second = (own, sec) if int(last(own)[2:]) >= int(last(sec)[2:]) else (sec, own)
+    return {"filing": merge(first, second)}
+
+
+def merge(first: dict, second: dict) -> dict:
+    """Fill the gaps in `first` from `second`, line by line. A year is used only if the two sources agree on revenue, profit and total
+    assets within 1% (same company, period, basis and currency); otherwise nothing is mixed."""
+    a, b = first["payload"], second["payload"]
+    num = lambda d: {(r.fiscal_year, r.field): S._num(r.value) for r in d.itertuples()}  # noqa: E731
+    na, nb = num(a), num(b)
+    same = [y for y in set(a["fiscal_year"]) & set(b["fiscal_year"])
+            if all((y, f) in na and (y, f) in nb and abs(na[(y, f)] - nb[(y, f)]) <= 0.01 * abs(na[(y, f)]) for f in ("revenue", "net_income", "total_assets"))]
+    add = b[[r.fiscal_year in same and (r.fiscal_year, r.field) not in na for r in b.itertuples()]]
+    if add.empty:
+        return first
+    return {**first, "payload": pd.concat([a, add.assign(source_document=second["source"] + ": " + add["source_document"])], ignore_index=True),
+            "filled": f"{len(add)} gaps filled from {second['source']} ({', '.join(sorted(same))}); the two sources agree on revenue, profit and assets"}
 
 
 def available(uploads=()) -> dict:
     """{ticker: kind} for every company that has statements without Yahoo."""
     out = {f"{s}.NS": "filed" for s in stored_symbols()}
-    out.update({t: "auto" for t in C.SEC_FILERS})
+    out = {**{t: "auto" for t in C.SEC_FILERS}, **out}
     out.update({t: "upload" for t in uploads})
     return out
 
@@ -284,12 +313,52 @@ def upload_record(ticker: str, df: pd.DataFrame, filename: str) -> dict:
     return _record(ticker, "upload", "Uploaded by the visitor (this session only)", filename[:60], "uploaded", df, D.ts(D.now_ist()))
 
 
-def apply_price(sc, price: float, when) -> None:
-    """A price typed in by the visitor, used only if no price feed is available. Labelled with its date; never called live."""
+_SYM_COL = ("symbol", "tckrsymb", "ticker", "nse symbol", "security", "scrip")
+_PX_COL = ("close", "clspric", "close_price", "closing price", "price", "last", "ltp", "lastpric")
+_PV_COL = ("prevclose", "prvsclsgpric", "prev_close", "previous close")
+_DT_COL = ("timestamp", "traddt", "date", "bizdt", "date1")
+
+
+def parse_prices(data: bytes, filename: str, known: set, default_date) -> tuple[dict, list[str]]:
+    """A file of prices the visitor may use: one row per company with a symbol and a price (an exchange end-of-day file also works).
+    -> ({ticker: (price, date, previous close or None)}, problems)"""
+    if len(data) > C.PRICE_FILE_MAX_MB * 1024 * 1024:
+        return {}, [f"The file is larger than {C.PRICE_FILE_MAX_MB} MB."]
+    try:
+        raw = (pd.read_excel(io.BytesIO(data), dtype=str, nrows=20000) if filename.lower().endswith((".xlsx", ".xlsm"))
+               else pd.read_csv(io.BytesIO(data), dtype=str, encoding="utf-8-sig", nrows=20000, skipinitialspace=True))
+    except Exception as e:  # noqa: BLE001
+        return {}, [f"The file could not be read ({type(e).__name__})."]
+    low = {str(c).strip().lower(): c for c in raw.columns}
+    col = lambda names: next((low[n] for n in names if n in low), None)  # noqa: E731
+    cs, cp, cv, cd = col(_SYM_COL), col(_PX_COL), col(_PV_COL), col(_DT_COL)
+    if cs is None or cp is None:
+        return {}, ["The file needs a 'symbol' column and a 'price' (or 'close') column."]
+    ser = next((low[n] for n in ("series", "sctysrs") if n in low), None)
+    out, today = {}, pd.Timestamp(D.now_ist().date())
+    for _, r in raw.iterrows():
+        if ser is not None and str(r[ser]).strip().upper() not in ("EQ", "BE", "BZ"):
+            continue
+        t = _sym(str(r[cs]).strip().upper()) + ".NS"
+        x = S._num(r[cp])
+        if t not in known or pd.isna(x) or not 0 < x < 1e7:
+            continue
+        when = pd.to_datetime(r[cd], errors="coerce") if cd is not None else pd.NaT
+        when = pd.Timestamp(default_date) if pd.isna(when) else pd.Timestamp(when).tz_localize(None)
+        if when > today:
+            return {}, [f"{t}: the price date {when:%d %b %Y} is in the future."]
+        pv = S._num(r[cv]) if cv is not None else float("nan")
+        out[t] = (float(x), when.date(), None if pd.isna(pv) or pv <= 0 else float(pv))
+    return out, [] if out else ["No row matched an NSE symbol in the company list."]
+
+
+def apply_price(sc, price: float, when, prev: float | None = None) -> None:
+    """A price supplied by the visitor, used only if no price feed is available. Labelled with its date; never called live."""
     if sc.market.get("price_live") and not sc.market.get("price_manual"):
         return
     m = sc.market
     m.pop("valued_at", None)
+    m["price_prev"] = prev
     m.update(price_manual=True, price_live=float(price), price_live_date=str(when), price_time=f"{pd.Timestamp(when):%d %b %Y}, entered by you",
              price_source=f"entered by the visitor, dated {when}", live_fetched_at=str(when), live_status="entered")
     y = next((y for y in sc.years if pd.notna(sc.v("shares", y))), None)
