@@ -177,13 +177,17 @@ Historical backtesting, AI analyst, Export centre, Methodology, Data sources (up
 6. K2 and K4 were refined after the first live run. Band cut-offs marked OURS are design choices.
 7. The course's cash-flow accrual example and formula differ in sign; the formula's sign is used. Ohlson is sensitive to units.
 8. Missing: Kaynes DSCR principal FY24–FY26, Kaynes FY23 dividends, CCD FY14 audit opinion.
-9. SME stocks are left out. Online, 31 companies have statements without an upload (section 11).
+9. SME stocks are left out. Online, 133 companies are ready. Others are looked up when opened, but many fail (section 11).
 
 ## 11. The online version (7 December 2026)
 
 Full detail: docs/IMPLEMENTATION_REPORT.md.
 
-- **31 companies have accounts online**: 29 from annual reports and 2 from SEC filings (Infosys, Dr. Reddy's). 2,649 can be searched. Any other company: upload its annual report PDF.
+- **133 companies are ready online**: 29 from annual reports read earlier, 2 from SEC filings (Infosys, Dr. Reddy's) and **102 retrieved automatically** (12,629 figures). 2,649 can be searched.
+- **Any other company is looked up when opened.** On the live site, 6 of 18 randomly chosen companies, mostly small, succeeded, in 11 to 26 seconds. Of 213 mostly large companies tried, 102 succeeded.
+- **Accuracy of the automatic figures**, compared with Yahoo on your computer (102 companies, two years, within 3%): total assets 191 of 191, operating cash flow 191 of 191, net profit 189 of 191,
+  revenue 134 of 192. Most revenue gaps look like definitions, such as excise duty or subsidy; not every one was checked.
+- **Finding:** Reliance Power's FY26 consolidated audit opinion is **qualified** (PDF p. 184).
 - **3,416 stored figures from 44 reports**, each with document and page. A parser reads them by rule and rejects a report that fails its accounting tests.
 - **No automatic prices online.** Public display of exchange prices needs a licence. A visitor can add a dated price.
 - **37 companies tested in online mode, 0 with errors**; 31 have accounts.
@@ -200,7 +204,7 @@ Full detail: docs/IMPLEMENTATION_REPORT.md.
 | Do not say | Say |
 |---|---|
 | "Real-time prices" | "Delayed prices, refreshed every 15 minutes" |
-| "Covers all NSE companies" | "2,649 companies searchable; 31 with accounts in the online version" |
+| "Covers all NSE companies" | "2,649 companies searchable; 133 ready; others fetched where the annual report can be found and verified" |
 | "Kaynes is committing fraud" | "Kaynes shows signals that need verification" |
 | "ETS works for every sector" | "ETS is validated for EMS; other sectors get sector analysis" |
 | "174 metrics and 13 models implemented" | "47 metrics and 8 models in use, chosen from a 174-metric, 13-model registry" |

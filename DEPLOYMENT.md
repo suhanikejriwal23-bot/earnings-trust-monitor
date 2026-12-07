@@ -12,9 +12,25 @@ The app no longer stops when Yahoo is off. Each company uses the first source th
 | 2 | The visitor's own file | Any company | Uploaded, this session only, never saved | On |
 | 3 | Stored annual-report figures (`company_filings/`) | 29 companies, to March 2026 | Historical | On |
 | 4 | US SEC EDGAR (Form 20-F) | Infosys and Dr. Reddy's; also fills gaps for Wipro | Automatic, checked daily | On |
-| 5 | None | Every other company | Shown as unavailable. Nothing is estimated | - |
+| 5 | **The company's own website** (`auto_filings.py`) | Any company whose annual report can be found, downloaded and verified. 102 stored in `company_auto/`; others are fetched when opened | Retrieved automatically | On |
+| 6 | None | Every other company | Shown as unavailable, with the reason. Nothing is estimated | - |
 
-An upload replaces any other source for that visitor. Every screen carries a label: Automatically updated, Historical, Uploaded by you, or Unavailable.
+An upload replaces any other source for that visitor. Every screen carries a label: Automatically updated, Historical, Retrieved automatically, Uploaded by you, or Unavailable.
+
+## Automatic retrieval
+
+When a visitor opens a company with no accounts, the app looks for them by itself:
+
+1. It finds the company's own website (hints in `references/company_sites.json`, checked against the page).
+2. It looks for the annual report there. Public web indexes help with addresses only; the file comes from the company.
+3. It reads the statements by rule, without AI.
+4. It keeps them only if the report is the company's own and the accounts add up.
+
+Rules it keeps: it obeys robots.txt, names itself, stops when a site refuses, never visits NSE, BSE, Yahoo or data vendors, and stores figures with a link and page, not the PDF.
+Switch it off with the setting `ETM_AUTO = "0"`.
+
+**To fetch many companies at once (free):** on GitHub open **Actions > Fetch annual reports > Run workflow**. It saves the results to the repository. It runs only when you press the button, and it
+has not been run on GitHub yet.
 
 **Works for every visitor without Yahoo:** search, back-test, methodology, uploads, and a delayed price chart (TradingView's free widget, for viewing only).
 **Works for a company with statements:** analysis, forensic scores, peers, scenarios, AI and Excel.
@@ -26,6 +42,7 @@ An upload replaces any other source for that visitor. Every screen carries a lab
 | NSE | Terms of Use prohibit systematic or automated collection. **Always off online, no override** |
 | Yahoo Finance | The library says the data is for personal use. Academic use does not by itself give permission to show it online. **Unresolved: off** |
 | US SEC EDGAR | Official free API. The SEC treats its site content as public information and asks for credit. Limit 10 requests a second; the app makes one per company per day |
+| Company websites (automatic) | Public reports, fetched one at a time under each site's robots.txt. Sites that refuse are left alone. Each site's own terms were not read |
 | Annual reports | Published by the companies. The repository stores figures with document link and page, not the PDFs |
 | TradingView widget | Free to embed with its branding kept. Delayed prices only |
 | European Central Bank | Reference exchange rates, used to translate Infosys from US dollars. Credit the source |
@@ -61,6 +78,7 @@ Why: no pledge or NSE data (Governance pillar has too little data), no Benford t
 | `GEMINI_MODEL` | Optional | Forces one free model |
 | `ETM_SEC_CONTACT` | Optional | Contact text sent to the SEC with each request, as it asks of automated users |
 | `ETM_YAHOO` | Cloud only | `"1"` = the owner confirms permission for Yahoo data |
+| `ETM_AUTO` | Optional | `"0"` = do not look for annual reports automatically |
 | `ETM_PUBLIC` | Testing only | `"1"` = behave like the cloud on your own computer |
 
 Never put a key in a code file. `.streamlit/secrets.toml` is git-ignored.

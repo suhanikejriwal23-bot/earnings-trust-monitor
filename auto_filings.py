@@ -711,6 +711,7 @@ def retrieve(ticker: str, names: list[str], api_key: str | None = None, budget: 
         out["ok"] = bool(rows)
         if not rows and not out["why"]:
             out["why"] = ("Its website refuses automated downloads." if web.refused and not out["reports"] else
+                          "Its website asks automated programs not to download its reports." if out["reports"] and all(x["result"].startswith("not allowed") for x in out["reports"]) else
                           "No report on its website could be read and verified." if out["reports"] else "No annual report was found on its website.")
     except TimeoutError:
         out["why"] = out["why"] or "The search ran out of time."
@@ -751,6 +752,8 @@ def _from_site(web, ticker, names, domain, home, body, note, rows, out, docs, ea
             o, op, n, sec = read_report(data, names)
         except Refused as e:
             rep["result"] = str(e)
+            if len(out["reports"]) < 12:
+                tries -= 1            # nothing was downloaded
             continue
         except Exception as e:  # noqa: BLE001
             rep["result"] = f"{type(e).__name__}: {str(e)[:80]}"
@@ -772,7 +775,7 @@ def _from_site(web, ticker, names, domain, home, body, note, rows, out, docs, ea
         if op:
             new.append({**new[0], "field": "audit_opinion", "fiscal_year": o.years[0], "period_end": f"20{o.years[0][2:]}-03-31", "value": op[0], "unit": "text",
                         "page": f"PDF p.{op[1]}", "note": "Auditor's report, read by rule"})
-        if rows:          # an older report must agree with the newer one on the year they share, and be the same kind of accounts
+        if rows:          # an older report must be the same kind of accounts (consolidated or standalone)
             if new[0]["basis"] != next(iter(rows.values()))["basis"]:
                 rep["result"] = "different basis from the first report"
                 continue

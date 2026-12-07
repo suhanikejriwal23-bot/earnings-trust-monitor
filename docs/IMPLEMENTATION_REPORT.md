@@ -2,6 +2,33 @@
 
 7 December 2026. Website: https://earnings-trust-monitor.streamlit.app/ (address unchanged). Extra cost: ₹0.
 
+## Update, later on 7 December: automatic retrieval
+
+The app now looks for a company's annual report by itself when the company is opened. Upload is the fallback. How it works and the rules it keeps: [DEPLOYMENT.md](../DEPLOYMENT.md).
+
+| Requested company | Result | Years |
+|---|---|---|
+| Reliance Power, Suzlon, Adani Power, Eternal (Zomato), RVNL | Retrieved automatically | FY25, FY26 |
+| Coal India, IRFC | Retrieved automatically | FY23 to FY26 |
+
+- **102 companies retrieved automatically**, 133 ready in all. Nobody typed in their figures.
+- **Success rate:** 102 of 213 mostly large companies, and 6 of 18 randomly chosen ones on the live site. This is **not** full NSE coverage.
+- **Why others fail:** the site refuses programs or forbids downloads in robots.txt; the report is a scanned picture; the site builds its pages with JavaScript (Eternal and RVNL needed a browser on the
+  computer that prepared the stored figures); or the layout cannot be read, as with several public-sector banks.
+- **Errors found and fixed:** comparing with Yahoo exposed wrong readings that had passed the accounting checks, for example Eicher's joint venture read as Eicher. Each kind now has its own check.
+- **Accuracy now** (102 companies, two years, within 3% of Yahoo): total assets 191 of 191, equity 192 of 192, operating cash flow 191 of 191, net profit 189 of 191, revenue 134 of 192.
+  Most revenue gaps look like definitions; not every one was checked.
+- **Tests:** 612 page loads (six pages for 102 companies) with no errors. The validated EMS results are unchanged.
+- **Prices:** still no free feed that permits public display.
+
+<details><summary>Companies retrieved automatically</summary>
+
+ABCAPITAL, ADANIENT, ADANIGREEN, ADANIPOWER, AMBUJACEM, ANGELONE, APLAPOLLO, APOLLOTYRE, ARVIND, ASHOKLEY, ASTRAL, AUBANK, AUROPHARMA, BALRAMCHIN, BDL, BHARATFORG, BHEL, BPCL, CDSL, CEATLTD, COALINDIA, COCHINSHIP, COROMANDEL, CROMPTON, DATAPATTNS, DIVISLAB, EICHERMOT, EIDPARRY, ESCORTS, ETERNAL, EXIDEIND, FACT, GAIL, GLENMARK, GODREJCP, GODREJPROP, GRASIM, GSFC, HAL, HAVELLS, HDFCAMC, HEROMOTOCO, HINDZINC, IDFCFIRSTB, IGL, INDIGO, INDUSINDBK, IRCON, IRFC, JINDALSTEL, JSWENERGY, JSWINFRA, JUBLFOOD, KAJARIACER, KALYANKJIL, KEC, LAURUSLABS, LT, LTF, LTTS, LUPIN, M&M, MANKIND, MARICO, MAXHEALTH, MPHASIS, MRF, MUTHOOTFIN, NAUKRI, NMDC, NTPC, OIL, PAGEIND, PETRONET, PIDILITIND, PIIND, PNBGILTS, RELAXO, RELINFRA, RPOWER, RVNL, SJVN, SUNDARMFIN, SUNTV, SUZLON, SYNGENE, TATACOMM, TATACONSUM, TATAELXSI, TATATECH, TECHM, TEJASNET, THERMAX, TITAN, TMPV, TORNTPHARM, TRENT, TVSMOTOR, UPL, VTL, WELCORP, YESBANK
+
+</details>
+
+The sections below describe the state before this update.
+
 ## In short
 
 - Companies with accounts online: **31, up from 9**. All 2,649 NSE companies can be searched; the rest need an upload.
