@@ -631,15 +631,35 @@ def names_match(texts: list[str], pages: list[str], names: list[str]) -> bool:
     return any(len(x) >= 8 and x in head for x in ("".join(w for w in words(n) if w not in ("limited", "ltd")) for n in names))
 
 
+def own_part(texts: list[str], names: list[str]) -> list[str]:
+    """The same pages with other companies' accounts blanked: some reports also print a subsidiary's or joint venture's full statements.
+    A part starts at an auditor's report addressed to that company and ends at the next one addressed to this company."""
+    out = FP.Pages(texts)
+    out.src = getattr(texts, "src", None)
+    seen_own = stranger = False
+    for i, t in enumerate(texts):
+        low = FP.clean(t)
+        if re.search(r"independent auditor", low, re.I):
+            m = _MEMBERS.search(re.sub(r"\s+", " ", low))
+            if m:
+                mine = any(same_company(m.group(1), n) for n in names)
+                seen_own, stranger = seen_own or mine, not mine and seen_own
+        if stranger:
+            out[i] = ""
+    return out
+
+
 def read_report(data: bytes, names: list[str]) -> tuple[FP.Parsed, tuple | None, int, tuple]:
     """Locate the statements with a fast text pass, then read those pages. -> (parsed, audit opinion, pages, sector)"""
-    texts = FP.fast_pages(data)
-    o = FP.parse_pdf(data, texts)
-    if not o.ok and FP.is_spread(data):
-        halves = FP.fast_pages(data, split=True)
-        o2 = FP.parse_pdf(data, halves)
-        if len(o2.rows) > len(o.rows):
-            texts, o = halves, o2
+    o, texts = None, []
+    if FP.is_spread(data):                # two pages on one sheet: read the halves first, so two statements never share a page
+        texts = FP.fast_pages(data, split=True)
+        o = FP.parse_pdf(data, own_part(texts, names))
+    if o is None or not o.ok:
+        flat = FP.fast_pages(data)
+        o2 = FP.parse_pdf(data, own_part(flat, names))
+        if o is None or o2.ok or len(o2.rows) > len(o.rows):
+            texts, o = flat, o2
     op = None
     if o.pages:
         op = FP.audit_opinion(texts, o.pages["BS"][0])
@@ -730,9 +750,9 @@ def _from_site(web, ticker, names, domain, home, body, note, rows, out, docs, ea
         except Exception as e:  # noqa: BLE001
             rep["result"] = f"{type(e).__name__}: {str(e)[:80]}"
             continue
+        if KEEP:
+            (KEEP / f"{_sym(ticker)}_{o.years[0] if o.ok else 'no'}_{tries}.pdf").write_bytes(data)
         if not o.ok:
-            if KEEP:
-                (KEEP / f"{_sym(ticker)}_{tries}.pdf").write_bytes(data)
             if any("another company" in x for x in o.problems) and strangers < 3:
                 strangers += 1
                 tries -= 1
@@ -783,10 +803,17 @@ def pack(r: dict) -> dict:
             "rows": [[x["fiscal_year"], x["field"], x["value"], x["unit"], docs.index(x["source_document"]), x["page"], x["note"][:110]] for x in r["rows"]]}
 
 
+def _sector(d: dict) -> dict:
+    sec = dict(d.get("sector") or {})
+    if sec and not sec.get("id"):
+        sec["id"], sec["how"] = FP.name_sector(d.get("company") or "")
+    return sec
+
+
 def unpack(d: dict) -> dict:
     rows = [{"company": d["company"], "ticker": d["ticker"], "fiscal_year": fy, "period_end": f"20{fy[2:]}-03-31", "field": f, "value": v, "unit": u, "basis": d["basis"],
              "accounting_standard": d["std"], "source_document": d["docs"][k], "page": pg, "note": n} for fy, f, v, u, k, pg, n in d["rows"]]
-    return {"ok": True, "rows": rows, "site": d.get("site"), "sector": d.get("sector") or {}, "fetched_at": d.get("fetched_at"), "why": "", "reports": [], "log": []}
+    return {"ok": True, "rows": rows, "site": d.get("site"), "sector": _sector(d), "fetched_at": d.get("fetched_at"), "why": "", "reports": [], "log": []}
 
 
 def _load(path) -> dict | None:
@@ -814,7 +841,7 @@ def sector_ids() -> dict:
     for sym, f in found().items():
         k = (str(f), f.stat().st_mtime_ns)
         if k not in _meta:
-            _meta[k] = ((_load(f) or {}).get("sector") or {}).get("id")
+            _meta[k] = _sector(_load(f) or {}).get("id")
         if _meta[k]:
             out[f"{sym}.NS"] = _meta[k]
     return out

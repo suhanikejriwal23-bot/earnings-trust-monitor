@@ -15,7 +15,7 @@ import re
 import threading
 from dataclasses import dataclass, field
 
-VERSION = 5          # raise when the reading rules change: cached results from older rules are then read again
+VERSION = 6          # raise when the reading rules change: cached results from older rules are then read again
 UNITS = {"crore": 1.0, "million": 0.1, "lakh": 0.01, "thousand": 0.0001, "billion": 100.0}      # to Rs crore
 MUST = ["revenue", "pbt", "net_income", "total_assets", "total_equity_gross", "cfo", "cfi", "cff"]
 _FIX = {"昀椀": "fi", "昀氀": "fl", "ﬁ": "fi", "ﬂ": "fl", "ﬀ": "ff", "ﬃ": "ffi", " ": " ", "–": "-", "—": "-", "−": "-", "‑": "-", "’": "'"}
@@ -261,6 +261,7 @@ def _score_page(t: str) -> dict:
     if "interest earned" in low and "interest expended" in low and "operating expenses" in low and "provisions" in low:
         s["PL"], s["bank"] = 6, True
     s["con"] = "consolidated" in low
+    s["head"] = bool(re.search(r"consolidated (balance sheet|statement of (profit|assets)|profit (and|&) loss)", low))
     s["junk"] = bool(re.search(r"quarter ended|three months|unaudited|highlights|ratio analysis|standalone (balance|statement|financial)", low)) and not s["con"]
     return s
 
@@ -283,7 +284,9 @@ def _pick(pages, sc, standalone: bool) -> dict:
     for b in cand["BS"]:
         for p in [x for x in cand["PL"] if -3 <= x - b <= 4 and bool(sc[x].get("bank")) == bool(sc[b].get("bank"))]:
             for c in [x for x in cand["CF"] if -1 <= x - min(b, p) <= 12]:
-                pts = sc[b]["BS"] + sc[p]["PL"] + sc[c]["CF"] + 4 * sc[b]["con"] + 4 * sc[p]["con"] + 2 * sc[c]["con"] - 0.2 * abs(c - b) + b / 1e4
+                pts = sc[b]["BS"] + sc[p]["PL"] + sc[c]["CF"] + 4 * sc[b]["con"] + 4 * sc[p]["con"] + 2 * sc[c]["con"] - 0.2 * abs(c - b)
+                # two sets headed "consolidated": the first is the company's own, a later one belongs to a subsidiary or joint venture printed at the back
+                pts += 3 - b / 200 if sc[b].get("head") and sc[p].get("head") else b / 1e4
                 if pts > why:
                     best, why = (b, p, c), pts
     if not best:
@@ -462,7 +465,7 @@ def _pl(rows, t: _Take, page):
             t.put("_named_exp", nums, page, line, add=True)
         elif own_is(r"^exceptional (items?|\(?loss|\(?gain)") or (is_(r"^exceptional items?") and not is_(r"before|after")):
             t.put("unusual_items", nums, page, line)
-        elif is_(r"profit.{0,14} before.{0,60}tax") and not is_(r"before (exceptional|share)|exceptional items?,? (and )?tax|and exceptional|before tax and|regulatory"):
+        elif is_(r"profit.{0,14} before.{0,60}tax") and not is_(r"before (exceptional|share)|exceptional items?,? (and )?tax|and exceptional|before tax and|regulatory|discontinu"):
             t.out.rows.pop(("pbt", 0), None)
             t.out.rows.pop(("pbt", 1), None)
             t.put("pbt", nums, page, line)
@@ -682,9 +685,13 @@ def parse(pages: list[str], use_pages: dict | None = None) -> Parsed:
         return out
     if "total current assets" not in lowb and re.search(r"interest income", lowp) and re.search(r"impairment (on|of) financial|net loss on|fees and commission", lowp):
         out.kind = "nbfc"
-    sec = "nca"
+    sec, wide = "nca", 0
     for i in loc["BS"]:
-        sec = _bs(_two_years(lines_of(pages[i]), pages[i]), t, i + 1, sec)
+        rows = _two_years(lines_of(pages[i]), pages[i])
+        wide += sum(len(n) >= 3 and None not in n[-3:] and abs(n[-3]) >= 100 and 0.1 < (abs(n[-3]) + 1) / (abs(n[-1]) + 1) < 10 for _, n, _, _ in rows)
+        sec = _bs(rows, t, i + 1, sec)
+    if wide >= 5:
+        out.problems.append("The balance sheet prints more than two year-ends and the columns could not be told apart.")
     for i in loc["PL"]:
         _pl(lines_of(pages[i]), t, i + 1)
     sec = "o"
@@ -809,6 +816,13 @@ def _finish(o: Parsed):
             chk(f"{y}: income - expenses = profit before tax", False, bridge + (g("unusual_items", i) or 0), g("pbt", i), 0.12)
         if None not in (g("pbt", i), g("tax", i), g("_pat", i)):      # soft: joint-venture profit can be added after tax
             chk(f"{y}: profit before tax - tax = profit", False, g("pbt", i) - g("tax", i), g("_pat", i), 0.06)
+            below = abs(g("pbt", i) - g("tax", i) - g("_pat", i))
+            if None not in (g("revenue", i), g("total_expenses", i)):
+                base = g("revenue", i) + (g("other_income", i) or 0) - g("total_expenses", i)
+                above = min(abs(base + k * (g("unusual_items", i) or 0) - g("pbt", i)) for k in (-1, 0, 1))
+                big = 0.3 * max(abs(g("pbt", i)), abs(g("_pat", i)), 1)
+                o.checks.append({"check": f"{y}: profit before tax fits the statement", "ok": not (below > big and above > big), "hard": True,
+                                 "detail": f"off by {above:,.0f} from income less expenses and by {below:,.0f} from profit plus tax"})
         if None not in (g("net_income", i), g("_pat", i)):
             chk(f"{y}: owners' profit within total profit", True, 1.0, 1.0 if abs(g("net_income", i)) <= abs(g("_pat", i)) * 1.25 + 1 else 0.0, 0.01)
     if None not in (g("cfo"), g("cfi"), g("cff"), g("cash"), g("cash", 1)):
@@ -816,6 +830,9 @@ def _finish(o: Parsed):
         size = max(abs(g("cfo")), abs(g("cfi")), abs(g("cff")), 1)
         own = g("_net_inc")                 # the statement's own 'net increase in cash': overdrafts can make it differ from the balance sheet
         tied = abs(move - net) <= 0.25 * size or (own is not None and abs(own - net) <= max(0.02 * size, 0.5))
+        op = g("_cash_open")
+        shifted = op is not None and abs(op - g("cash")) <= 0.02 * max(abs(op), 1) < abs(move) and abs(net) > 0.03 * max(abs(op), 1)
+        o.checks.append({"check": f"{o.years[0]}: the balance sheet columns are the right years", "ok": not shifted, "hard": True, "detail": ""})
         o.checks.append({"check": f"{o.years[0]}: cash flows explain the change in cash", "ok": tied, "hard": True,
                          "detail": f"net flow {net:,.2f}, change in cash {move:,.2f}; small gaps are exchange rates, overdrafts or acquired cash"})
     for m in MUST:
@@ -881,6 +898,21 @@ SECTOR_WORDS = {
 }
 
 
+NAME_WORDS = {             # used only when the report's words do not settle it
+    "power_utilities": r"\b(power|electricity|hydro)\b(?!.*(financ|equip|system|transformer|control|industrial))", "pharma": r"pharma|laborator|\bdrugs?\b|life ?sciences?|biotech",
+    "cement": r"\bcements?\b", "metals_mining": r"\bsteels?\b|alumin|\bispat\b|\bzinc\b|\bcopper\b|\bmining\b|\bminerals?\b|\biron\b|metals?\b|ferro",
+    "it_services": r"software|infotech|infosystems|\bit services|datamatics", "real_estate": r"realt(y|ors)|properties|\bestates?\b|developers|housing develop",
+    "infrastructure": r"infrastructure|infraproject|\binfra\b|construction|engineers india|road", "oil_gas": r"petroleum|\bpetro|\bgas\b|\boil\b|refiner",
+    "automobile": r"motors?\b|automotive|\bauto\b|\btyres?\b|gears?\b", "telecom": r"telecom|communications?$", "fmcg": r"consumer|\bfoods?\b|beverages?|brewer|dairy|agro",
+    "retail_discretionary": r"retail|fashion|jewell?er|\bhotels?\b|lifestyle|restaurants?"}
+
+
+def name_sector(name: str) -> tuple[str | None, str]:
+    """Registry sector from the company's own name, when exactly one fits."""
+    hit = [k for k, v in NAME_WORDS.items() if re.search(v, name.lower())]
+    return (hit[0], "the company's name; its report's words do not point to one sector") if len(hit) == 1 else (None, "the report's words do not point to one sector")
+
+
 def sector_of(texts: list[str], o: Parsed, name: str = "") -> tuple[str | None, str]:
     """(registry sector or None, how). Banks and NBFCs from the format of the accounts; others from the words of the report."""
     if o.kind == "bank":
@@ -894,7 +926,9 @@ def sector_of(texts: list[str], o: Parsed, name: str = "") -> tuple[str | None, 
     for k, v in SECTOR_WORDS.items():
         if re.search(v, nm):
             hits[k] = hits[k] * 1.5 + 25
+    if len(re.findall(r"wind turbine|\bwtgs?\b|solar modules?|solar cells?", blob)) * 1e5 / n > 12:      # makes power equipment, does not sell power
+        return None, "it makes power equipment, which the sector list does not cover"
     top = sorted(hits.items(), key=lambda x: -x[1])
     if top[0][1] >= 12 and top[0][1] >= 1.35 * top[1][1]:
         return top[0][0], f"the words used in its report (strongest: {top[0][0].replace('_', ' ')})"
-    return None, "the report's words do not point to one sector"
+    return name_sector(name)

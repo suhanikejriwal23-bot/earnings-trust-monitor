@@ -65,8 +65,8 @@ def resolve(ticker: str, info: dict, sc=None) -> dict:
     if not ind:
         return {"id": None, "name": "Not classified", "confidence": "none", "how": "no industry on Yahoo", "financial": None}
     kind = "manufacturing" if ind in C.MANUFACTURING_INDUSTRIES or info.get("makes_goods") else "non-financial"
-    return {"id": None, "name": f"Other {kind}", "confidence": "low (Yahoo industry only)", "financial": False,
-            "how": f"Yahoo industry: {ind}; no registry sector, so only metrics common to all non-financial sectors",
+    return {"id": None, "name": f"Other {kind}", "confidence": "low" if who != "Yahoo" else "low (Yahoo industry only)", "financial": False,
+            "how": (f"Yahoo industry: {ind}; no registry sector" if who == "Yahoo" else ind) + ", so only metrics common to all non-financial sectors",
             "manufacturing": kind == "manufacturing"}
 
 
