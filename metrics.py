@@ -587,10 +587,11 @@ def m_gov_events(sc, fy, asof=None):
     if manual is not None:
         op = manual.get("audit_opinion", "")
         res = manual.get("auditor_resigned", "")
+        gsrc = (sc.nse.get("gov_src") or {}).get(fy, {})
         # same scale as the announcement scan: modified opinion / auditor resignation = 2, emphasis of matter = 1
         lvl = 2 if (op in ("qualified", "adverse", "disclaimer") or res == "yes") else 1 if "emphasis" in op else 0
-        r.value, r.inputs = float(lvl), {"audit_opinion": {"value": op, "source": "backtest_history.csv"},
-                                         "auditor_resigned": {"value": res, "source": "backtest_history.csv"}}
+        r.value, r.inputs = float(lvl), {"audit_opinion": {"value": op, "source": gsrc.get("audit_opinion", "not stated")},
+                                         "auditor_resigned": {"value": res, "source": gsrc.get("auditor_resigned", "not stated")}}
         r.extra["matches"] = [f"audit_opinion={op}", f"auditor_resigned={res}"]
         return r
     ann = sc.nse.get("announcements") or []

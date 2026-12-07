@@ -675,6 +675,11 @@ def _from_filing(ticker: str, pulls: dict, filing: dict) -> StdCompany:
         sc.currency_note = (f"Accounts filed with the US SEC under {', '.join(stds)}"
                             + (", in US dollars, translated with ECB reference rates (year average for income and cash flow, closing for the balance sheet)"
                                if fx else "") + ". They can differ from the Ind AS accounts.")
+    y0 = sc.years[0]
+    if sc.market["mcap_fy_end"].get(y0):         # no price feed: value the company at its latest year-end, dated, never called live
+        when = f"{sc.fy_end[y0]:%d %b %Y}"
+        sc.market.update(mcap_live=sc.market["mcap_fy_end"][y0], valued_at=when, live_fetched_at=when, live_status="historical",
+                         mcap_source=f"year-end market value, {sc.market['price_fy_end_date'].get(y0)}")
     sc.notes.append(f"Statements: {filing['source']}, {filing['endpoint']}, {filing['fetched_at']}.")
     return sc
 
@@ -725,7 +730,7 @@ def from_long(df: pd.DataFrame, name: str, label: str, price_pull: dict | None =
     sc = StdCompany(ticker=df["ticker"].iloc[0], name=name)
     fys = sorted(df["fiscal_year"].unique(), key=lambda s: int(s[2:]), reverse=True)
     sc.values = pd.DataFrame(index=FIELDS, columns=fys, dtype=float)
-    promoter, pledge, gov, other = [], [], {}, {}
+    promoter, pledge, gov, other, mcap, gov_src = [], [], {}, {}, {}, {}
     for _, r in df.iterrows():
         fy, fld, raw = r["fiscal_year"], r["field"].strip(), r["value"].strip()
         end = pd.Timestamp(r["period_end"]) if r["period_end"] else pd.Timestamp(f"20{fy[2:]}-03-31")
@@ -744,6 +749,9 @@ def from_long(df: pd.DataFrame, name: str, label: str, price_pull: dict | None =
             pledge.append({"date": end, "pledge_pct_of_promoter": _num(raw), "how": src})
         elif fld in ("audit_opinion", "auditor_resigned"):
             gov.setdefault(fy, {})[fld] = raw.lower()
+            gov_src.setdefault(fy, {})[fld] = src
+        elif fld == "mcap_fy_end":
+            mcap[fy] = (_num(raw), src)
         else:   # manual exhibits, e.g. rpt_advances (S7-8 Advance-to-Revenue); kept, not scored
             other.setdefault(fy, {})[fld] = {"value": _num(raw), "source": src}
     _derive(sc, {"is": pd.DataFrame(), "bs": pd.DataFrame(), "cf": pd.DataFrame()},
@@ -763,9 +771,12 @@ def from_long(df: pd.DataFrame, name: str, label: str, price_pull: dict | None =
     sc.market.setdefault("price_fy_end", {})
     sc.market["mcap_fy_end"] = {fy: px * sc.v("shares", fy) / C.RUPEES_PER_CRORE
                                 for fy, px in sc.market["price_fy_end"].items() if pd.notna(sc.v("shares", fy))}
+    for fy, (x, src) in mcap.items():            # the company's own year-end market capitalisation
+        sc.market["mcap_fy_end"][fy] = x
+        sc.market.setdefault("price_fy_end_date", {})[fy] = f"{sc.fy_end[fy].date()}, {src}"
     sc.nse = {"promoter": pd.DataFrame(promoter or None, columns=["date", "promoter_pct"]),
               "pledge": pd.DataFrame(pledge or None, columns=["date", "pledge_pct_of_promoter", "how"]),
-              "announcements": [], "manual_gov": gov, "manual_other": other, "fields_used": {}, "notes": []}
+              "announcements": [], "manual_gov": gov, "gov_src": gov_src, "manual_other": other, "fields_used": {}, "notes": []}
     return sc
 
 

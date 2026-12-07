@@ -26,7 +26,7 @@ import standardise as S
 KINDS = {"auto": "Automatically updated", "filed": "Historical: company filings", "upload": "Uploaded by you", "none": "Unavailable"}
 COLUMNS = ["company", "ticker", "fiscal_year", "period_end", "field", "value", "unit", "basis", "accounting_standard",
            "source_document", "page", "note"]
-EXTRA_FIELDS = ["price_fy_end", "promoter_pct", "pledge_pct_of_promoter", "audit_opinion", "auditor_resigned"]
+EXTRA_FIELDS = ["price_fy_end", "mcap_fy_end", "promoter_pct", "pledge_pct_of_promoter", "audit_opinion", "auditor_resigned"]
 MUST = ["revenue", "net_income", "cfo", "total_assets"]      # scores.analysis_year needs these in one year
 _SIGNED_OUT = {"capex", "dividends"}
 
@@ -289,6 +289,7 @@ def apply_price(sc, price: float, when) -> None:
     if sc.market.get("price_live") and not sc.market.get("price_manual"):
         return
     m = sc.market
+    m.pop("valued_at", None)
     m.update(price_manual=True, price_live=float(price), price_live_date=str(when), price_time=f"{pd.Timestamp(when):%d %b %Y}, entered by you",
              price_source=f"entered by the visitor, dated {when}", live_fetched_at=str(when), live_status="entered")
     y = next((y for y in sc.years if pd.notna(sc.v("shares", y))), None)

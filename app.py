@@ -312,7 +312,7 @@ SEL = (tk, tuple(sorted(TICKERS[1:])))          # memo, answers and the Excel fi
 an, sc = analyses[tk], std[tk]
 years = sorted(an.get("years", {}), key=lambda s: int(s[2:]), reverse=True)
 fy = settings.selectbox("Year", years, index=0, key=f"fy_{tk}",
-                        format_func=lambda y: y + ("  (latest, live valuation)" if y == an.get("fy") else "")) if years else None
+                        format_func=lambda y: y + (("  (latest, live valuation)" if C.ALLOW_YAHOO else "  (latest)") if y == an.get("fy") else "")) if years else None
 
 with st.sidebar:
     @st.fragment(run_every=timedelta(minutes=C.PRICE_TTL_MIN))
@@ -716,6 +716,7 @@ def pill(text, tone):
     return f"<span class='pill' style='color:{fg};background:{bg}'>{text}</span>"
 
 
+MC_LABEL = f"Market cap at {mkt['valued_at']}: " if mkt.get("valued_at") else "Market cap "
 data_pill = pill({"auto": "↻ ", "filed": "▤ ", "upload": "↑ "}.get(KIND, "") + P.KINDS[KIND], "muted")
 tone_ = "muted" if sc.scope else {"Add": "green", "Exi": "red"}.get(dec["action"][:3], "amber")
 trust = pill("○ Not rated: sector analysis", "muted") if sc.scope else pill(
@@ -723,12 +724,13 @@ trust = pill("○ Not rated: sector analysis", "muted") if sc.scope else pill(
 st.markdown(
     f"<div class='co'><div class='co-id'><div class='mono'>{U.symbol_of(tk)[:3]}</div><div><div class='co-n'>{sc.name}</div>"
     f"<div class='small'>NSE: {U.symbol_of(tk)} &nbsp;·&nbsp; {SECTOR['name']} &nbsp;·&nbsp; "
-    f"{crore(mkt.get('mcap_live'), 'Market cap ') + ' &nbsp;·&nbsp; ' if mkt.get('mcap_live') else ''}{fy}{' (past year)' if V['historical'] else ''}</div>"
+    f"{crore(mkt.get('mcap_live'), MC_LABEL) + ' &nbsp;·&nbsp; ' if mkt.get('mcap_live') else ''}{fy}{' (past year)' if V['historical'] else ''}</div>"
     f"<div style='margin-top:6px'>{trust} {data_pill}</div></div></div>"
     + (f"<div><div class='px'>₹{px_:,.2f}</div><div style='text-align:right;font-size:12.5px'>{day}</div>"
        f"<div class='small' style='text-align:right'>{'Price' if mkt.get('price_manual') else 'Delayed price, set'} "
        f"{mkt.get('price_time') or mkt.get('price_live_date')}</div></div>" if px_ else
-       "<div class='small' style='text-align:right'>No share price loaded.<br>Add one under Data sources.</div>")
+       "<div class='small' style='text-align:right'>" + (f"Valued at {mkt['valued_at']}, not today." if mkt.get("valued_at") else "No share price loaded.")
+       + "<br>Add a newer price under Data sources.</div>")
     + "</div>", unsafe_allow_html=True)
 if page == "Overview" and KIND in ("filed", "upload"):
     st.caption({"filed": f"Historical data: company annual reports, {kind_meta.get('fetched_at')}. It does not update by itself. Every figure's "
@@ -1004,6 +1006,7 @@ if page == "Market data":
         show_df(pd.DataFrame(stats))
         st.caption(f"Multiples use {an['fy']} statements and "
                    + ("the price you entered." if mkt.get("price_manual") else "the delayed price." if px_ else
+                      f"the market value at {mkt['valued_at']} in the annual report." if mkt.get("valued_at") else
                       "a share price. None is loaded: add one under Data sources."))
         prom = (sc.nse or {}).get("promoter")
         if prom is not None and len(prom):
@@ -1204,7 +1207,7 @@ if page == "Peer comparison":
             f3 = go.Figure(go.Bar(x=[x_[0] for x_ in v_], y=[x_[2] for x_ in v_], text=[f"{x_[2]:.1f}x" for x_ in v_],
                                   textposition="outside", cliponaxis=False, hovertemplate="%{x}: %{y:.1f}x<extra></extra>",
                                   marker=dict(color=[K["claret"] if x_[1] else K["peer"] for x_ in v_], cornerradius=4)))
-            show_fig(base_layout(f3, h=300, title=dict(text="P/E on the delayed price", font=dict(size=13)), showlegend=False), key="quad")
+            show_fig(base_layout(f3, h=300, title=dict(text="P/E on the delayed price" if C.ALLOW_YAHOO else "P/E", font=dict(size=13)), showlegend=False), key="quad")
         else:
             q = pdf.dropna(subset=["ETS"])
             f3 = go.Figure()
@@ -1226,7 +1229,7 @@ if page == "Peer comparison":
                 f3.add_annotation(x=med * C.CVPE_PREMIUM_LIMIT, y=4, text="1.2x peer median", showarrow=False,
                                   xanchor="left", font=dict(size=11, color=K["muted"]))
             f3 = base_layout(f3, h=300, title=dict(text="Trust vs price: top-left = quality on sale", font=dict(size=13)))
-            f3.update_xaxes(title="Cash-Verified P/E (x, live)")
+            f3.update_xaxes(title="Cash-Verified P/E (x, live)" if C.ALLOW_YAHOO else "Cash-Verified P/E (x)")
             f3.update_yaxes(title="Earnings Trust Score", range=[0, 100])
             show_fig(f3, key="quad")
             if pdf["CV-P/E"].isna().any():
