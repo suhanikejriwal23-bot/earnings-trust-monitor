@@ -608,6 +608,11 @@ def same_company(a: str, b: str) -> bool:
     miss_a, miss_b = [w for w in wa if not hit(w, wb)], [w for w in wb if not hit(w, wa)]
     soft = {"india", "indian", "industries", "corporation", "corp", "enterprises", "inds", "international"}
     miss_a, miss_b = [w for w in miss_a if w not in soft], [w for w in miss_b if w not in soft]
+    if len(miss_a) == 1 and len(miss_b) > 1 or len(miss_b) == 1 and len(miss_a) > 1:          # 'HDFC AMC' = 'HDFC Asset Management Company'
+        short, full = (miss_a, miss_b) if len(miss_a) == 1 else (miss_b, miss_a)
+        ini = "".join(w[0] for w in full)
+        if len(ini) >= 2 and short[0] in (ini, ini + "c", ini + "cl", ini + "l"):
+            return True
     return not miss_a and not miss_b
 
 
@@ -616,7 +621,7 @@ def whose(texts: list[str]) -> list[str]:
     from collections import Counter
     blob = re.sub(r"\s+", " ", " ".join(FP.clean(t) for t in texts))
     for pat in (_MEMBERS, _BOARD):
-        c = Counter(re.sub(r"\s+", " ", m.group(1)).strip(" .,'").lower() for m in pat.finditer(blob))
+        c = Counter(re.sub(r"\s+", " ", m.group(1)).strip(" .,'").lower() for m in pat.finditer(blob) if not re.search(r"solely|purpose|\bthe (company|bank)\b|^(company|bank)\b", m.group(1), re.I))
         if c:
             return [n for n, _ in c.most_common(3)]
     return []

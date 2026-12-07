@@ -15,7 +15,7 @@ import re
 import threading
 from dataclasses import dataclass, field
 
-VERSION = 6          # raise when the reading rules change: cached results from older rules are then read again
+VERSION = 8          # raise when the reading rules change: cached results from older rules are then read again
 UNITS = {"crore": 1.0, "million": 0.1, "lakh": 0.01, "thousand": 0.0001, "billion": 100.0}      # to Rs crore
 MUST = ["revenue", "pbt", "net_income", "total_assets", "total_equity_gross", "cfo", "cfi", "cff"]
 _FIX = {"昀椀": "fi", "昀氀": "fl", "ﬁ": "fi", "ﬂ": "fl", "ﬀ": "ff", "ﬃ": "ffi", " ": " ", "–": "-", "—": "-", "−": "-", "‑": "-", "’": "'"}
@@ -32,6 +32,7 @@ class Parsed:
     problems: list = field(default_factory=list)
     basis: str = "consolidated"
     kind: str = "general"                           # general | nbfc | bank
+    shares_of: list = field(default_factory=list)   # (is it the owners' line?, this year, last year, page, line): every split between owners and minorities
 
     @property
     def ok(self) -> bool:
@@ -152,6 +153,7 @@ def parse_pdf(data: bytes, texts: list[str] | None = None) -> Parsed:
     return second if second.ok or first is None or len(second.rows) > len(first.rows) else first
 
 
+_HINDI = re.compile(r"[\u00a1-\u024f\u0900-\u097f\u02c6\u2021\u2026]")
 # fonts that lose the "fi" letter pair: Prot = Profit, nancial = financial
 _LOST = [(re.compile(r"\b([Pp])rot\b"), r"\1rofit"), (re.compile(r"\b([Bb])enets?\b"), r"\1enefit"), (re.compile(r"(?<![a-zA-Z])nancial"), "financial"),
          (re.compile(r"\bNancial"), "Financial"), (re.compile(r"(?<![a-zA-Z])nance\b"), "finance"), (re.compile(r"\b([Cc])ash ows?\b"), r"\1ash flows")]
@@ -160,6 +162,11 @@ _LOST = [(re.compile(r"\b([Pp])rot\b"), r"\1rofit"), (re.compile(r"\b([Bb])enets
 def clean(t: str) -> str:
     for a, b in _FIX.items():
         t = t.replace(a, b)
+    t = t.replace("\u2018", "'")
+    if len(_HINDI.findall(t)) > 120:          # a bilingual page: keep the English
+        t = re.sub(r"[^\s\d]*" + _HINDI.pattern + r"\S*", " ", t)
+    t = re.sub(r"(?<=[A-Za-z])[\x03-\x08\x0e-\x1f](?=[a-z])", "fi", t)
+    t = re.sub(r"\.{4,}", " ", t)
     for a, b in _LOST:
         t = a.sub(b, t)
     t = re.sub(r"[₹`]|(?<=\s)[HJCDK](?=\s+\d)", " ", t)          # rupee sign, and the letters some fonts use for it
@@ -180,7 +187,9 @@ def _val(tok: str):
 def lines_of(text: str) -> list[tuple[str, list, str]]:
     """[(label, numbers, printed line)] with wrapped labels joined. Label is lower case without list markers or note numbers."""
     out, buf = [], []
-    for raw in clean(text).split("\n"):
+    whole = clean(text)
+    decimals = len(re.findall(r"\d\.\d\d(?!\d)", whole)) >= 25
+    for raw in whole.split("\n"):
         ln = raw.strip()
         if not ln:
             continue
@@ -201,6 +210,8 @@ def lines_of(text: str) -> list[tuple[str, list, str]]:
         while len(nums) > 2 and (re.fullmatch(r"\(?\d{1,2}\)?", printed[0]) or (
                 re.fullmatch(r"\d{3}", printed[0]) and len(nums) == 3 and all(re.search(r"\.\d\d|^-$|^nil$", x, re.I) for x in printed[1:]))):
             nums, printed = nums[1:], printed[1:]
+        if decimals and len(nums) == 2 and all(re.fullmatch(r"\d{1,3}", x) for x in printed) and nums[0] and nums[1] and nums[0] < nums[1]:
+            nums, printed, ln = [], [], label or ln
         if len(nums) >= 2:
             full = " ".join(_tail(buf, label) + [label]).strip()
             own = _label(label) if re.search(r"[A-Za-z]", label) else _label(full)
@@ -254,7 +265,7 @@ def _score_page(t: str) -> dict:
     if re.search(r"revenue from operations|total revenue|total income", low) and re.search(r"profit.{0,20} before.{0,100}tax", low) and re.search(
             r"total expen|employee benefit|cost of materials", low) and re.search(r"depreciation", low) and re.search(r"finance costs?|interest", low) and "operating activities" not in low:
         s["PL"] = 3 + bool(re.search(r"earnings? per", low)) + bool(re.search(r"statement of profit (and|&) loss", low)) + ("comprehensive income" in low)
-    if re.search(r"operating activities", low) and re.search(r"(statement of (consolidated )?cash ?flows?|cash ?flows? statement).*depreciation|(invest(ing|ment)|financing) activities|income tax(es)? (paid|\(paid)|direct taxes paid", low) and re.search(r"before tax|before working capital|working capital changes", low):
+    if re.search(r"operating activities", low) and re.search(r"(statement of (consolidated )?cash ?flows?|cash ?flows? statement).*depreciation|(invest(ing|ment)|financing) activities|income tax(es)? (paid|\(paid)|direct taxes paid", low) and re.search(r"before tax|before working capital|working capital changes|profit (for the (year|period)|from continuing)|adjustments for", low):
         s["CF"] = 3 + (len(re.findall(r"net cash", low)) >= 1) + bool(re.search(r"statement of cash ?flows?|cash ?flow statement", low))
     if "deposits" in low and "advances" in low and "borrowings" in low and re.search(r"capital (and|&) liabilities|cash and balances? with reserve bank", low) and "schedule" in low:
         s["BS"], s["bank"] = 6, True
@@ -283,8 +294,9 @@ def _pick(pages, sc, standalone: bool) -> dict:
     best, why = None, -1
     for b in cand["BS"]:
         for p in [x for x in cand["PL"] if -3 <= x - b <= 4 and bool(sc[x].get("bank")) == bool(sc[b].get("bank"))]:
-            for c in [x for x in cand["CF"] if -1 <= x - min(b, p) <= 12]:
-                pts = sc[b]["BS"] + sc[p]["PL"] + sc[c]["CF"] + 4 * sc[b]["con"] + 4 * sc[p]["con"] + 2 * sc[c]["con"] - 0.2 * abs(c - b)
+            # a bank prints its schedules and notes between the profit and loss account and the cash flow statement
+            for c in [x for x in cand["CF"] if -1 <= x - min(b, p) <= (95 if sc[b].get("bank") else 12)]:
+                pts = sc[b]["BS"] + sc[p]["PL"] + sc[c]["CF"] + 4 * sc[b]["con"] + 4 * sc[p]["con"] + 2 * sc[c]["con"] - (0.02 if sc[b].get("bank") else 0.2) * abs(c - b)
                 # two sets headed "consolidated": the first is the company's own, a later one belongs to a subsidiary or joint venture printed at the back
                 pts += 3 - b / 200 if sc[b].get("head") and sc[p].get("head") else b / 1e4
                 if pts > why:
@@ -308,7 +320,7 @@ def _pick(pages, sc, standalone: bool) -> dict:
 
 def detect_unit(text: str) -> str:
     low = clean(text).lower()
-    if re.search(r"000'?s? omitted|in '?000|in thousands|\bthousands\b|rs\.? ?'000", low) and not re.search(r"in crore|\( ?. ?crore", low):
+    if re.search(r"000'?s? omitted|in '?000|in thousands|\bthousands\b|rs\.? ?'000", low) and not re.search(r"crore", low):
         return "thousand"
     for u, pat in (("crore", r"\bcrores?\b|\bcr\.?\)|in cr\b"), ("million", r"\bmillions?\b|\bmn\b"), ("lakh", r"\blakhs?\b|\blacs?\b"), ("billion", r"\bbillions?\b")):
         if re.search(pat, low):
@@ -319,6 +331,10 @@ def detect_unit(text: str) -> str:
 def detect_years(text: str) -> list[str]:
     ys = [int(y) for y in re.findall(r"(?:31(?:st)? ?march,? ?|march ?31(?:st)?,? ?|31[./-]0?3[./-]|31-mar-)\s*(20\d\d)", re.sub(r"\s+", " ", clean(text)).lower())]
     ys = list(dict.fromkeys(ys))[:2]
+    if len(ys) < 2:
+        m = re.search(r"(?<![\d/-])(20[12]\d) (20[12]\d)(?![\d/-])", re.sub(r"\s+", " ", clean(text))[:1500])
+        if m and int(m.group(1)) == int(m.group(2)) + 1 and (not ys or ys[0] in (int(m.group(1)), int(m.group(2)))):
+            ys = [int(m.group(1)), int(m.group(2))]
     return [f"FY{y % 100:02d}" for y in sorted(ys, reverse=True)]
 
 
@@ -337,7 +353,7 @@ def _bank(pages, loc, t, o):
             for lab, nums, line, own in lines_of(pages[i]):
                 if len(nums) < 2:
                     continue
-                if key == "BS" and re.search(r"^total", own):
+                if key == "BS" and re.search(r"^total|[ ]total$", own):
                     t.put("total_assets", nums, i + 1, line)
                     continue
                 for f, pat in table:
@@ -347,9 +363,11 @@ def _bank(pages, loc, t, o):
                             o.rows.pop(("net_income", 1), None)
                         t.put(f, nums, i + 1, line)
                         break
-    sec = "o"
+    sec, main = "o", t.scale
+    t.scale = UNITS[detect_unit("\n".join(pages[i] for i in loc["CF"])) or o.unit]          # some banks print the cash flow statement in another unit
     for i in loc["CF"]:
         sec = _cf(lines_of(pages[i]), t, i + 1, sec)
+    t.scale = main
     g = o.get
 
     def setv(f, i, v, line, like):
@@ -382,6 +400,11 @@ def _bank(pages, loc, t, o):
             left = g("revenue", i) - g("interest_expended", i) - g("operating_expenses_fin", i) - (g("_prov", i) or 0)
             ok = abs(left - g("net_income", i)) <= 0.08 * abs(g("net_income", i)) + 1 if g("_prov", i) is not None else left >= g("net_income", i) - 1
             o.checks.append({"check": f"{o.years[i]}: income less costs gives the profit", "ok": ok, "hard": True, "detail": f"{left:,.0f} against {g('net_income', i):,.0f}"})
+    if None not in (g("cfo"), g("cfi"), g("cff"), g("cash"), g("cash", 1)):
+        move, net = g("cash") - g("cash", 1), g("cfo") + g("cfi") + g("cff")
+        size = max(abs(g("cfo")), abs(g("cfi")), abs(g("cff")), abs(move), 1)
+        o.checks.append({"check": f"{o.years[0]}: cash flows explain the change in cash", "ok": abs(move - net) <= 0.25 * size, "hard": True,
+                         "detail": f"net flow {net:,.0f}, change in cash {move:,.0f}"})
     for m in [x for x in MUST if x != "pbt"]:
         if (m, 0) not in o.rows:
             o.problems.append(f"Not found: {m.replace('_', ' ')}")
@@ -412,6 +435,7 @@ class _Take:
 
 def _pl(rows, t: _Take, page):
     owners, pat_seen = True, ("_pat", 0) in t.out.rows
+    pat_part = False
     parts: list | None = None                      # lines under a "Revenue from operations" heading whose total is printed without a label
     for lab, nums, line, own in rows:
         if len(nums) < 2 and re.search(r"^revenue from operations?$", own):
@@ -422,15 +446,27 @@ def _pl(rows, t: _Take, page):
                 t.put("revenue", nums, page, "Revenue from operations (total of the lines above) " + line)
                 parts = None
                 continue
-            parts = [parts[0] + a, parts[1] + b]
-            if re.search(r"^(total|other income)", own):
+            if re.search(r"^total income", own) and ("revenue", 0) not in t.out.rows and ("other_income", 0) in t.out.rows:
+                o0, o1 = (t.out.rows.get(("other_income", k), {}).get("value", 0.0) / t.scale for k in (0, 1))
+                if parts[0] and abs(parts[0] + o0 - a) <= 0.05 and abs(parts[1] + o1 - b) <= 0.05:      # one line of revenue, then other income, then the total
+                    t.put("revenue", parts, page, "Revenue from operations (the lines under that heading)")
                 parts = None
+            elif re.search(r"^other income", own):
+                pass
+            elif re.search(r"^total", own):
+                parts = None
+            else:
+                parts = [parts[0] + a, parts[1] + b]
         if len(nums) < 2:
             if re.search(r"attributable to", lab):
                 owners = "comprehensive" not in lab
             continue
         is_ = lambda p: re.search(p, lab)  # noqa: E731,B023
         own_is = lambda p: re.search(p, own)  # noqa: E731,B023
+        if pat_seen and None not in nums[-2:] and not is_(r"per (equity )?share|earnings"):
+            mi = is_(r"non-? ?controlling|minority")
+            if mi or is_(r"owners|equity holders|shareholders? of|equity shareholders|parent|of the company"):
+                t.out.shares_of.append((not mi, nums[-2] * t.scale, nums[-1] * t.scale, page, line))
         if own_is(r"^(total )?revenue from operations?( |$)") and "gross" not in own:
             t.put("revenue", nums, page, line)
         elif own_is(r"^total revenue from operations"):
@@ -478,9 +514,14 @@ def _pl(rows, t: _Take, page):
         elif own_is(r"^profit for the (year|period) before non-?controlling"):
             t.put("_pat", nums, page, line)
             pat_seen = True
-        elif own_is(r"^(net )?profit\s*/?\s*\(?(loss)?\)?\s*(for|after)\b|^profit after tax") and not own_is(r"attribut|before") and not pat_seen:
+        elif own_is(r"^(net )?profit\s*/?\s*\(?(loss)?\)?\s*(for|after)\b|^profit after tax") and not own_is(r"attribut|before") and (
+                not pat_seen or (pat_part and not own_is(r"(?<!and )(?<!& )discontinu|from continuing operations?$"))):
+            if pat_seen:
+                for k in (0, 1):
+                    t.out.rows.pop(("_pat", k), None)
+                    t.out.rows.pop(("net_income", k), None)
             t.put("_pat", nums, page, line)
-            pat_seen = True
+            pat_seen, pat_part = True, own_is(r"continuing") and not own_is(r"discontinu")
         elif pat_seen and owners and ("net_income", 0) not in t.out.rows and is_(r"owners|equity holders|shareholders? of|equity shareholders|parent") and not is_(r"non-?controlling|comprehensive|per (equity )?share"):
             t.put("net_income", nums, page, line)
         elif own_is(r"^(earnings per.{0,60})?(basic|basic and diluted|basic & diluted)\b|basic (and diluted )?(earnings|eps)") and max(abs(x or 0) for x in nums[-2:]) < 50000:
@@ -749,6 +790,9 @@ def _finish(o: Parsed):
         if g("_lease", i) is not None:
             setv("lease_liabilities", i, g("_lease", i), "lease liabilities", "_lease")
         # profit and loss
+        ti, oi, rv = g("_total_income", i), g("other_income", i), g("revenue", i)
+        if None not in (ti, oi, rv) and rv > 0 and 0.5 * rv < ti - oi < 0.985 * rv and abs(oi) < 0.5 * ti:
+            setv("revenue", i, ti - oi, "total income - other income (the revenue line is printed before taxes on sales)", "_total_income")
         # a services business buys in little: a few per cent of sales is not its cost of sales, so gross margin is left out
         if g("_materials", i) is not None and g("revenue", i) and g("_materials", i) < 0.12 * g("revenue", i):
             o.rows.pop(("_materials", i))
@@ -760,6 +804,15 @@ def _finish(o: Parsed):
         if g("pbt", i) is not None and g("_pat", i) is not None:
             if g("tax", i) is None:
                 setv("tax", i, g("pbt", i) - g("_pat", i), "profit before tax - profit for the year", "pbt")
+        pat = g("_pat", i)
+        if pat is not None and o.shares_of:          # the owners' line must add up to the profit for the year with a minority line, or equal it
+            minor = [x[1 + i] for x in o.shares_of if not x[0]] + [0.0]
+            fits = [x for x in o.shares_of if x[0] and any(abs(x[1 + i] + m - pat) <= max(0.004 * abs(pat), 0.06) for m in minor)]
+            now = g("net_income", i)
+            if fits and (now is None or not any(abs(now - x[1 + i]) < 0.01 for x in fits)):
+                o.rows[("net_income", i)] = {"value": round(fits[0][1 + i], 6), "page": fits[0][3], "line": fits[0][4]}
+            elif not fits and now is not None and abs(now - pat) > 0.15 * abs(pat) and not any(minor):
+                setv("net_income", i, pat, "profit for the year", "_pat")
         ni, pat = g("net_income", i), g("_pat", i)
         if pat is not None and (ni is None or abs(ni) > abs(pat) * 1.6 + 1):
             setv("net_income", i, pat - (g("_nci", i) or 0), "profit for the year" + (" less non-controlling interests" if g("_nci", i) else ""), "_pat")
@@ -796,6 +849,10 @@ def _finish(o: Parsed):
         est = ni * 1e7 / eps if eps and ni else None
         if est and est > 1e5 and (g("shares", i) is None or not 0.8 < g("shares", i) / est < 1.25):       # weighted average, from the company's own EPS
             o.rows[("shares", i)] = {"value": round(est), "page": o.rows[("_eps", i)]["page"], "line": f"owners' profit / basic EPS Rs {eps:g} (weighted average shares)"}
+    eps, ni = g("_eps"), g("net_income")
+    if eps and ni and abs(eps) > 0.2:          # a wrong unit makes the number of shares impossible
+        n = abs(ni * 1e7 / eps)
+        o.checks.append({"check": f"{o.years[0]}: the unit fits the earnings per share", "ok": 4e5 < n < 3e11, "hard": True, "detail": f"{n:,.0f} shares implied"})
     # identities
     def chk(name, hard, a, b, tol, detail=""):
         if a is None or b is None:
