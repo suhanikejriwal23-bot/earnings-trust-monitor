@@ -94,8 +94,12 @@ def suggest_peers(ticker: str, info: dict, known: set | None = None, n: int | No
         return [t for t in CASE_STUDY if t != ticker], "validated EMS case-study peers"
     if not C.ALLOW_YAHOO:
         import providers as P
-        sid = C.FILING_SECTORS.get(ticker)
-        same = [t for t in P.available() if t != ticker and sid and C.FILING_SECTORS.get(t) == sid][:n]
+        import auto_filings as A
+        sec = {**A.sector_ids(), **C.FILING_SECTORS}
+        sid = sec.get(ticker)
+        same = [t for t in P.available() if t != ticker and sid and sec.get(t) == sid]
+        same.sort(key=lambda t: t not in C.FILING_SECTORS)          # hand-checked accounts first
+        same = same[:n]
         return same, ("same sector, with accounts in the app" if same else "no other company of this sector has accounts in the app: add one under Data sources")
     ind = _yahoo_industry(info)
     if not ind:

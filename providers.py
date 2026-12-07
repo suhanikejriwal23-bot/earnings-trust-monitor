@@ -23,7 +23,7 @@ import config as C
 import data_fetch as D
 import standardise as S
 
-KINDS = {"auto": "Automatically updated", "filed": "Historical: company filings", "upload": "Uploaded by you", "none": "Unavailable"}
+KINDS = {"auto": "Automatically updated", "found": "Retrieved automatically: annual report", "filed": "Historical: company filings", "upload": "Uploaded by you", "none": "Unavailable"}
 COLUMNS = ["company", "ticker", "fiscal_year", "period_end", "field", "value", "unit", "basis", "accounting_standard",
            "source_document", "page", "note"]
 EXTRA_FIELDS = ["price_fy_end", "mcap_fy_end", "promoter_pct", "pledge_pct_of_promoter", "audit_opinion", "auditor_resigned"]
@@ -199,6 +199,10 @@ def sec_filing(ticker: str, refresh: bool = False) -> dict | None:
 def filing_for(ticker: str, refresh: bool = False) -> dict:
     """Permitted statements for a company when Yahoo is off or failed: {"filing": record} or {}."""
     sec, own = sec_filing(ticker, refresh), stored_filing(ticker)
+    if sec is None and own is None:          # already retrieved from the company's own website (auto_filings.py); never starts a search here
+        import auto_filings as A
+        rec = A.record(ticker, A.cached(ticker))
+        return {"filing": rec} if rec else {}
     if sec is not None and sec["payload"] is None:
         return {"filing": own or sec}
     if sec is None or own is None:
@@ -227,7 +231,8 @@ def merge(first: dict, second: dict) -> dict:
 def available(uploads=()) -> dict:
     """{ticker: kind} for every company that has statements without Yahoo."""
     out = {f"{s}.NS": "filed" for s in stored_symbols()}
-    out = {**{t: "auto" for t in C.SEC_FILERS}, **out}
+    import auto_filings as A
+    out = {**{f"{s}.NS": "found" for s in A.found()}, **{t: "auto" for t in C.SEC_FILERS}, **out}
     out.update({t: "upload" for t in uploads})
     return out
 

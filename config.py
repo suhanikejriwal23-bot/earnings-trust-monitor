@@ -77,6 +77,14 @@ UPLOAD_MAX_MB = 2
 SEC_USER_AGENT = f"EarningsTrustMonitor/1.0 ({os.environ.get('ETM_SEC_CONTACT') or 'academic research app'})"
 SEC_TTL_HOURS, SEC_YEARS = 24, 5
 ECB_URL = "https://data-api.ecb.europa.eu/service/data/EXR/D.USD+INR.EUR.SP00.A?startPeriod=2018-01-01&format=csvdata"
+# Automatic annual reports (auto_filings.py)
+AUTO_ON = _setting("ETM_AUTO") not in _OFF  # ETM_AUTO = "0" switches it off
+AUTO_MIN_FY = 2025                          # oldest acceptable latest year
+AUTO_LATEST_FY = 2026                       # last full financial year (FY26 ended March 2026)
+AUTO_BUDGET_S, AUTO_CRAWL_S, AUTO_MAX_DOCS, AUTO_MAX_MB = 170, 35, 5, 60
+AUTO_SITES_FILE = Path(__file__).resolve().parent / "references" / "company_sites.json"
+AUTO_KEEP_H, AUTO_RETRY_H = 24 * 120, 24    # verified figures are kept; a failure is tried again after a day
+AUTO_SITES: dict = {}                       # optional: {"SYMBOL": ["domain"]}; not needed, the site is found automatically
 PDF_MAX_MB, PDF_MAX_PAGES = 60, 800         # a visitor's annual report
 PRICE_FILE_MAX_MB = 12                     # a visitor's price file (one row per company)
 AI_SESSION_LIMIT, AI_DAILY_LIMIT = 15, 120  # AI requests per visitor session, and for the whole app per day (protects the free quota)
@@ -157,6 +165,8 @@ ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT if os.access(ROOT, os.W_OK) else Path(tempfile.gettempdir()) / "earnings_trust_monitor"
 CACHE_DIR = DATA_DIR / "cache"        # last successful pull of every source (auto-written)
 EXPORT_DIR = DATA_DIR / "exports"
+AUTO_DIR = CACHE_DIR / "auto_filings"     # what this server has retrieved
+AUTO_SEED = Path(__file__).resolve().parent / "company_auto"   # retrieved earlier by the same program and shipped with the app
 BACKTEST_CSV = ROOT / "backtest_history.csv"
 BACKTEST_EVENT_DATE = "2019-07-30"    # CCD: founder missing 29-30 Jul 2019, stock fell ~20% on 30 Jul (NSE); end point for lead time
 BACKTEST_LISTED = "2015-11-02"        # Coffee Day listed on the exchanges; earlier years had no public investors

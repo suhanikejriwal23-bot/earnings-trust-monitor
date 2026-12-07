@@ -1,0 +1,38 @@
+# Fetches annual reports for many companies with the same program the website uses, and stores the verified figures in company_auto/.
+# Free for a public repository. It runs only when someone presses "Run workflow" on the Actions page.
+name: Fetch annual reports
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "How long to run (minutes, at most 330)"
+        default: "300"
+      symbols:
+        description: "Only these NSE symbols, comma separated (blank = the next companies in the list)"
+        default: ""
+permissions:
+  contents: write
+concurrency: fetch-reports
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Fetch
+        env:
+          MINUTES: ${{ inputs.minutes }}
+          SYMBOLS: ${{ inputs.symbols }}
+        run: python tools/harvest.py --minutes "$MINUTES" --symbols "$SYMBOLS" --workers 5 --budget 300 --browser /usr/bin/google-chrome
+      - name: Save
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add company_auto references/auto_failures.json
+          git diff --cached --quiet || (git commit -m "Add automatically retrieved annual-report figures" && git pull --rebase && git push)

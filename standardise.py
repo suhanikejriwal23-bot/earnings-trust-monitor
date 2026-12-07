@@ -661,7 +661,7 @@ def standardise_company(ticker: str, pulls: dict) -> StdCompany:
 def _from_filing(ticker: str, pulls: dict, filing: dict) -> StdCompany:
     """Company built from a permitted source (providers.py) instead of Yahoo. Same schema, same engine."""
     df, kind = filing["payload"], filing.get("kind", "filed")
-    label = {"auto": "SEC EDGAR", "filed": "Annual report", "upload": "Upload"}[kind]
+    label = {"auto": "SEC EDGAR", "filed": "Annual report", "found": "Annual report", "upload": "Upload"}[kind]
     sc = from_long(df, df["company"].iloc[0], label, pulls.get("yf_history"), code="U" if kind == "upload" else "F")
     sc.ticker = ticker
     meta = C.SEC_FILERS.get(ticker, {})
@@ -670,10 +670,18 @@ def _from_filing(ticker: str, pulls: dict, filing: dict) -> StdCompany:
         sc.raw["info"].update(sector=meta["sector"], industry=meta["industry"], classified_by="SEC filing")
     if ticker in C.FILING_SECTORS:
         sc.raw["info"]["sector_id"] = C.FILING_SECTORS[ticker]
+    auto_sec = filing.get("sector") or {}
+    if auto_sec and not meta and ticker not in C.FILING_SECTORS:          # sector read from the report by rule
+        if auto_sec.get("id"):
+            sc.raw["info"].update(sector_id=auto_sec["id"], sector_how=auto_sec["how"])
+        else:
+            sc.raw["info"].update(industry="sector not clear from its report", classified_by="annual report", makes_goods=bool(auto_sec.get("made")))
     if filing.get("filled"):
         sc.notes.append(filing["filled"])
     bases = sorted(set(df["basis"]) - {"consolidated", "as uploaded", ""})
-    if bases:
+    if bases == ["standalone"]:
+        sc.currency_note = "The report has no consolidated accounts, so the company's own (standalone) accounts are shown."
+    elif bases:
         sc.currency_note = f"Accounts shown are for the {' / '.join(bases)} only, not the group: its reported ratios are on that basis."
     sc.pulls_meta = {k: {x: p.get(x) for x in ("source", "endpoint", "status", "fetched_at", "stale_since", "error")} for k, p in pulls.items()}
     stds = sorted(set(df["accounting_standard"]))

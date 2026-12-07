@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import io
 import re
+import threading
 from dataclasses import dataclass, field
 
+VERSION = 5          # raise when the reading rules change: cached results from older rules are then read again
 UNITS = {"crore": 1.0, "million": 0.1, "lakh": 0.01, "thousand": 0.0001, "billion": 100.0}      # to Rs crore
 MUST = ["revenue", "pbt", "net_income", "total_assets", "total_equity_gross", "cfo", "cfi", "cff"]
 _FIX = {"昀椀": "fi", "昀氀": "fl", "ﬁ": "fi", "ﬂ": "fl", "ﬀ": "ff", "ﬃ": "ffi", " ": " ", "–": "-", "—": "-", "−": "-", "‑": "-", "’": "'"}
@@ -28,10 +30,13 @@ class Parsed:
     years: list = field(default_factory=list)       # ["FY26", "FY25"]
     pages: dict = field(default_factory=dict)       # {"BS": [..], "PL": [..], "CF": [..]}
     problems: list = field(default_factory=list)
+    basis: str = "consolidated"
+    kind: str = "general"                           # general | nbfc | bank
 
     @property
     def ok(self) -> bool:
-        return not self.problems and all((m, 0) in self.rows for m in MUST) and all(c["ok"] for c in self.checks if c["hard"])
+        must = [m for m in MUST if m != "pbt"] if self.kind == "bank" else MUST
+        return not self.problems and all((m, 0) in self.rows for m in must) and all(c["ok"] for c in self.checks if c["hard"])
 
     def get(self, f, i=0):
         r = self.rows.get((f, i))
@@ -55,9 +60,108 @@ def pdf_pages(data: bytes, max_pages: int = 800, progress=None) -> list[str]:
     return out
 
 
+_pdfium = threading.Lock()          # PDFium is not thread-safe
+
+
+class Pages(list):
+    """Page texts. src[i] = the PDF page (from 1) that text i comes from: two texts share a page when a report is printed as two-page spreads."""
+    src: list | None = None
+
+
+def fast_pages(data: bytes, max_pages: int = 900, split: bool = False) -> list[str]:
+    """Text of every page with PDFium (several times faster than pypdf). Falls back to pypdf. split = cut wide pages into left and right halves."""
+    with _pdfium:
+        return _fast_pages(data, max_pages, split)
+
+
+def is_spread(data: bytes) -> bool:
+    """Are most pages two pages side by side?"""
+    try:
+        import pypdfium2 as pdfium
+        with _pdfium:
+            pdf = pdfium.PdfDocument(data)
+            try:
+                n = len(pdf)
+                wide = [w > 1.25 * h for w, h in (pdf.get_page_size(i) for i in range(n))]
+            finally:
+                pdf.close()
+        return n > 40 and sum(wide) > 0.5 * n
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _fast_pages(data: bytes, max_pages: int, split: bool = False) -> list[str]:
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        return pdf_pages(data, max_pages)
+    out = Pages()
+    out.src = []
+    pdf = pdfium.PdfDocument(data)
+    try:
+        for i in range(min(len(pdf), max_pages)):
+            try:
+                pg = pdf[i]
+                tp = pg.get_textpage()
+                w, h = pg.get_size()
+                for x in ([tp.get_text_bounded(left=0, right=w / 2), tp.get_text_bounded(left=w / 2, right=w)] if split and w > 1.25 * h else [tp.get_text_range()]):
+                    out.append(x.replace("\r\n", "\n").replace("\r", "\n").replace("\ufffe", "-"))
+                    out.src.append(i + 1)
+                tp.close()
+                pg.close()
+            except Exception:  # noqa: BLE001  one bad page must not lose the report
+                out.append("")
+                out.src.append(i + 1)
+    finally:
+        pdf.close()
+    return out
+
+
+def _some_pages(data: bytes, want: list[int]) -> dict:
+    import logging
+    from pypdf import PdfReader
+    logging.getLogger("pypdf").setLevel(logging.ERROR)
+    rd = PdfReader(io.BytesIO(data))
+    return {i: rd.pages[i].extract_text() or "" for i in want if i < len(rd.pages)}
+
+
+def parse_pdf(data: bytes, texts: list[str] | None = None) -> Parsed:
+    """Find the statements in the fast text, then read those pages with both text engines and keep the reading that passes its checks."""
+    texts = texts if texts is not None else fast_pages(data)
+    loc = find_pages(texts)
+    if not loc:
+        return parse(texts)
+    want = sorted({i for v in loc.values() for i in v})
+    src = getattr(texts, "src", None)
+    if src and len(set(src)) < len(src):          # a report of two-page spreads: one text engine only, and the pages quoted are the PDF's own
+        o = parse(texts, loc)
+        for r in o.rows.values():
+            r["page"] = src[r["page"] - 1]
+        return o
+    first = None
+    try:
+        alt = list(texts)
+        for i, t in _some_pages(data, want).items():
+            alt[i] = t or alt[i]
+        first = parse(alt, loc)
+        if first.ok:
+            return first
+    except Exception:  # noqa: BLE001  pypdf cannot open some files
+        pass
+    second = parse(texts, loc)
+    return second if second.ok or first is None or len(second.rows) > len(first.rows) else first
+
+
+# fonts that lose the "fi" letter pair: Prot = Profit, nancial = financial
+_LOST = [(re.compile(r"\b([Pp])rot\b"), r"\1rofit"), (re.compile(r"\b([Bb])enets?\b"), r"\1enefit"), (re.compile(r"(?<![a-zA-Z])nancial"), "financial"),
+         (re.compile(r"\bNancial"), "Financial"), (re.compile(r"(?<![a-zA-Z])nance\b"), "finance"), (re.compile(r"\b([Cc])ash ows?\b"), r"\1ash flows")]
+
+
 def clean(t: str) -> str:
     for a, b in _FIX.items():
         t = t.replace(a, b)
+    for a, b in _LOST:
+        t = a.sub(b, t)
     t = re.sub(r"[₹`]|(?<=\s)[HJCDK](?=\s+\d)", " ", t)          # rupee sign, and the letters some fonts use for it
     return re.sub(r"[ \t]+", " ", t)
 
@@ -94,7 +198,8 @@ def lines_of(text: str) -> list[tuple[str, list, str]]:
         nums = [_val(m.group()) for m in tail]
         printed = [m.group().strip() for m in tail]
         # drop note references such as 3, 4(a), 17 printed before the amounts
-        while len(nums) > 2 and re.fullmatch(r"\(?\d{1,2}\)?", printed[0]):
+        while len(nums) > 2 and (re.fullmatch(r"\(?\d{1,2}\)?", printed[0]) or (
+                re.fullmatch(r"\d{3}", printed[0]) and len(nums) == 3 and all(re.search(r"\.\d\d|^-$|^nil$", x, re.I) for x in printed[1:]))):
             nums, printed = nums[1:], printed[1:]
         if len(nums) >= 2:
             full = " ".join(_tail(buf, label) + [label]).strip()
@@ -141,46 +246,67 @@ def _score_page(t: str) -> dict:
     low = re.sub(r"\s+", " ", clean(t).lower())
     big = len(re.findall(r"\d[\d,]*\.\d{1,2}|\d{1,3}(?:,\d{2,3})+", low))
     s = {"BS": 0, "PL": 0, "CF": 0}
-    if big < 14:
+    if big < 14 and len(re.findall(r"(?m)(?:\(?\d[\d,]*(?:\.\d+)?\)?|-) +(?:\(?\d[\d,]*(?:\.\d+)?\)?|-)[ 	]*$", t)) < 9:      # figures in whole crores have no decimals
         return {**s, "con": False}
-    if re.search(r"total[ -]{1,4}equity (and|&) liabilities|total liabilities and equity", low) and ("total current liabilities" in low or "trade payables" in low or "borrowings" in low):
+    if re.search(r"total[ -]{1,4}equity (and|&) liabilities|total liabilities and equity", low) and (
+            "total current liabilities" in low or "trade payables" in low or "borrowings" in low or "debt securities" in low or "financial liabilities" in low):
         s["BS"] = 3 + ("total assets" in low) + ("trade receivables" in low) + ("balance sheet" in low)
     if re.search(r"revenue from operations|total revenue|total income", low) and re.search(r"profit.{0,20} before.{0,100}tax", low) and re.search(
             r"total expen|employee benefit|cost of materials", low) and re.search(r"depreciation", low) and re.search(r"finance costs?|interest", low) and "operating activities" not in low:
         s["PL"] = 3 + bool(re.search(r"earnings? per", low)) + bool(re.search(r"statement of profit (and|&) loss", low)) + ("comprehensive income" in low)
-    if re.search(r"operating activities", low) and re.search(r"(invest(ing|ment)|financing) activities|income tax(es)? (paid|\(paid)|direct taxes paid", low) and re.search(r"before tax|before working capital|working capital changes", low):
+    if re.search(r"operating activities", low) and re.search(r"(statement of (consolidated )?cash ?flows?|cash ?flows? statement).*depreciation|(invest(ing|ment)|financing) activities|income tax(es)? (paid|\(paid)|direct taxes paid", low) and re.search(r"before tax|before working capital|working capital changes", low):
         s["CF"] = 3 + (len(re.findall(r"net cash", low)) >= 1) + bool(re.search(r"statement of cash ?flows?|cash ?flow statement", low))
+    if "deposits" in low and "advances" in low and "borrowings" in low and re.search(r"capital (and|&) liabilities|cash and balances? with reserve bank", low) and "schedule" in low:
+        s["BS"], s["bank"] = 6, True
+    if "interest earned" in low and "interest expended" in low and "operating expenses" in low and "provisions" in low:
+        s["PL"], s["bank"] = 6, True
     s["con"] = "consolidated" in low
     s["junk"] = bool(re.search(r"quarter ended|three months|unaudited|highlights|ratio analysis|standalone (balance|statement|financial)", low)) and not s["con"]
     return s
 
 
 def find_pages(pages: list[str]) -> dict:
+    """{"BS": [...], "PL": [...], "CF": [...]} of the consolidated statements; the company's own accounts if the report has no consolidated ones."""
     sc = [_score_page(t) for t in pages]
-    cand = {k: [i for i, s in enumerate(sc) if s[k] >= 3 and not s.get("junk")] for k in ("BS", "PL", "CF")}
+    got = _pick(pages, sc, False)
+    if got:
+        return got
+    head = re.compile(r"consolidated (balance sheet|statement of profit|profit (and|&) loss|statement of assets)")
+    if any(head.search(re.sub(r"\s+", " ", clean(t).lower())) and sc[i]["BS"] + sc[i]["PL"] >= 3 for i, t in enumerate(pages)):
+        return {}                 # consolidated accounts exist but could not be read: do not pass off the parent's own
+    return _pick(pages, sc, True)
+
+
+def _pick(pages, sc, standalone: bool) -> dict:
+    cand = {k: [i for i, s in enumerate(sc) if s[k] >= 3 and (standalone or not s.get("junk"))] for k in ("BS", "PL", "CF")}
     best, why = None, -1
     for b in cand["BS"]:
-        for p in [x for x in cand["PL"] if -3 <= x - b <= 4]:
-            for c in [x for x in cand["CF"] if 0 <= x - min(b, p) <= 9]:
+        for p in [x for x in cand["PL"] if -3 <= x - b <= 4 and bool(sc[x].get("bank")) == bool(sc[b].get("bank"))]:
+            for c in [x for x in cand["CF"] if -1 <= x - min(b, p) <= 12]:
                 pts = sc[b]["BS"] + sc[p]["PL"] + sc[c]["CF"] + 4 * sc[b]["con"] + 4 * sc[p]["con"] + 2 * sc[c]["con"] - 0.2 * abs(c - b) + b / 1e4
                 if pts > why:
                     best, why = (b, p, c), pts
     if not best:
         return {}
     b, p, c = best
-    bs = [b - 1, b] if b > 0 and "total assets" not in clean(pages[b]).lower().split("equity and liabilities")[0] and re.search(
-        r"total assets|current assets", clean(pages[b - 1]).lower()) and b - 1 not in (p, c) else [b]
-    if "financing activities" not in clean(pages[c]).lower() and c + 1 < len(pages):
+    low = lambda i: clean(pages[i]).lower()  # noqa: E731
+    bs = [b - 1, b] if b > 0 and "total assets" not in low(b).split("equity and liabilities")[0] and re.search(
+        r"total assets|current assets|financial assets", low(b - 1)) and b - 1 not in (p, c) and not sc[b].get("bank") else [b]
+    if len(bs) == 1 and not sc[b].get("bank") and "total assets" in low(b) and not re.search(r"total[ -]{1,4}(equity (and|&) liabilities|liabilities and equity)", low(b)) and b + 1 < len(pages):
+        bs = [b, b + 1]
+    if "financing activities" not in low(c) and c + 1 < len(pages):
         cf = [c, c + 1]
     else:
-        cf = [c, c + 1] if c + 1 < len(pages) and re.search(r"financing activities", clean(pages[c + 1]).lower()) and not re.search(
-            r"(net cash|cash flows?)[^\n]{0,60}financing activities[^\n]*\d{2}", clean(pages[c]).lower()) else [c]
-    pl = [p] if re.search(r"earnings? (\(.{0,10}\) )?per", clean(pages[p]).lower()) or p + 1 >= len(pages) or p + 1 in (b, c) else [p, p + 1]
+        cf = [c, c + 1] if c + 1 < len(pages) and re.search(r"financing activities", low(c + 1)) and not re.search(
+            r"(net cash|cash flows?)[^\n]{0,60}financing activities[^\n]*\d{2}", low(c)) else [c]
+    pl = [p] if re.search(r"earnings? (\(.{0,10}\) )?per", low(p)) or p + 1 >= len(pages) or p + 1 in (b, c) else [p, p + 1]
     return {"BS": bs, "PL": pl, "CF": cf}
 
 
 def detect_unit(text: str) -> str:
     low = clean(text).lower()
+    if re.search(r"000'?s? omitted|in '?000|in thousands|\bthousands\b|rs\.? ?'000", low) and not re.search(r"in crore|\( ?. ?crore", low):
+        return "thousand"
     for u, pat in (("crore", r"\bcrores?\b|\bcr\.?\)|in cr\b"), ("million", r"\bmillions?\b|\bmn\b"), ("lakh", r"\blakhs?\b|\blacs?\b"), ("billion", r"\bbillions?\b")):
         if re.search(pat, low):
             return u
@@ -196,6 +322,68 @@ def detect_years(text: str) -> list[str]:
 # ---------------------------------------------------------------------------
 # Statements
 # ---------------------------------------------------------------------------
+def _bank(pages, loc, t, o):
+    """Form A / Form B (Banking Regulation Act) statements."""
+    BS = [("_cap", r"^capital\b"), ("_res", r"^reserves"), ("deposits", r"^deposits"), ("borrowings_fin", r"^borrowings"), ("_c1", r"^cash and balances?"),
+          ("_c2", r"^balances? with banks"), ("investment_assets", r"^investments"), ("advances", r"^advances"), ("_mi", r"^minority interest")]
+    PL = [("interest_income", r"^interest earned"), ("non_interest_income", r"^other income"), ("interest_expended", r"^interest expended"),
+          ("operating_expenses_fin", r"^operating expenses"), ("_prov", r"^provisions (and|&) contingencies"),
+          ("net_income", r"^(consolidated )?(net )?profit.{0,30}(for the year|attributable to)|^net profit"), ("pbt", r"profit before tax")]
+    for key, table in (("BS", BS), ("PL", PL)):
+        for i in loc[key]:
+            for lab, nums, line, own in lines_of(pages[i]):
+                if len(nums) < 2:
+                    continue
+                if key == "BS" and re.search(r"^total", own):
+                    t.put("total_assets", nums, i + 1, line)
+                    continue
+                for f, pat in table:
+                    if re.search(pat, own) and not re.search(r"brought forward", own):
+                        if f == "net_income" and "attributable to the group" in lab:
+                            o.rows.pop(("net_income", 0), None)
+                            o.rows.pop(("net_income", 1), None)
+                        t.put(f, nums, i + 1, line)
+                        break
+    sec = "o"
+    for i in loc["CF"]:
+        sec = _cf(lines_of(pages[i]), t, i + 1, sec)
+    g = o.get
+
+    def setv(f, i, v, line, like):
+        o.rows[(f, i)] = {"value": round(v, 4), "page": o.rows[(like, i)]["page"], "line": line}
+    for i in (0, 1):
+        if None not in (g("_cap", i), g("_res", i)):
+            eq = g("_cap", i) + g("_res", i)
+            setv("equity", i, eq, "capital + reserves and surplus", "_res")
+            setv("total_equity_gross", i, eq + (g("_mi", i) or 0), "capital + reserves" + (" + minority interest" if g("_mi", i) else ""), "_res")
+            setv("capital_stock", i, g("_cap", i), "capital", "_cap")
+        if None not in (g("total_assets", i), g("total_equity_gross", i)):
+            setv("total_liab", i, g("total_assets", i) - g("total_equity_gross", i), "total assets - equity", "total_assets")
+        if None not in (g("interest_income", i), g("non_interest_income", i)):
+            setv("revenue", i, g("interest_income", i) + g("non_interest_income", i), "interest earned + other income", "interest_income")
+        if None not in (g("interest_income", i), g("interest_expended", i)):
+            setv("net_interest_income", i, g("interest_income", i) - g("interest_expended", i), "interest earned - interest expended", "interest_income")
+            setv("interest", i, g("interest_expended", i), "interest expended", "interest_expended")
+        if g("borrowings_fin", i) is not None:
+            setv("total_debt", i, g("borrowings_fin", i), "borrowings (deposits are not counted as debt)", "borrowings_fin")
+        if None not in (g("_c1", i), g("_c2", i)):
+            setv("cash", i, g("_c1", i) + g("_c2", i), "cash and RBI balances + balances with banks", "_c1")
+        if g("cfo", i) is not None and g("cff", i) is not None and g("dividends", i) is None:
+            pass
+        parts = [g(f, i) for f in ("_cap", "_res", "deposits", "borrowings_fin")]
+        if g("total_assets", i) is not None and None not in parts:
+            share = sum(parts) / g("total_assets", i)
+            o.checks.append({"check": f"{o.years[i]}: capital, reserves, deposits and borrowings fit inside the balance sheet", "ok": 0.75 <= share <= 1.0, "hard": True,
+                             "detail": f"{share:.0%} of total assets"})
+        if None not in (g("revenue", i), g("interest_expended", i), g("operating_expenses_fin", i), g("net_income", i)):
+            left = g("revenue", i) - g("interest_expended", i) - g("operating_expenses_fin", i) - (g("_prov", i) or 0)
+            ok = abs(left - g("net_income", i)) <= 0.08 * abs(g("net_income", i)) + 1 if g("_prov", i) is not None else left >= g("net_income", i) - 1
+            o.checks.append({"check": f"{o.years[i]}: income less costs gives the profit", "ok": ok, "hard": True, "detail": f"{left:,.0f} against {g('net_income', i):,.0f}"})
+    for m in [x for x in MUST if x != "pbt"]:
+        if (m, 0) not in o.rows:
+            o.problems.append(f"Not found: {m.replace('_', ' ')}")
+
+
 class _Take:
     """Collects figures: first match wins unless add=True (then rows are summed)."""
 
@@ -221,17 +409,35 @@ class _Take:
 
 def _pl(rows, t: _Take, page):
     owners, pat_seen = True, ("_pat", 0) in t.out.rows
+    parts: list | None = None                      # lines under a "Revenue from operations" heading whose total is printed without a label
     for lab, nums, line, own in rows:
+        if len(nums) < 2 and re.search(r"^revenue from operations?$", own):
+            parts = [0.0, 0.0]
+        elif parts is not None and len(nums) >= 2 and None not in nums[-2:]:
+            a, b = nums[-2:]
+            if parts[0] and abs(parts[0] - a) <= 0.02 and abs(parts[1] - b) <= 0.02:
+                t.put("revenue", nums, page, "Revenue from operations (total of the lines above) " + line)
+                parts = None
+                continue
+            parts = [parts[0] + a, parts[1] + b]
+            if re.search(r"^(total|other income)", own):
+                parts = None
         if len(nums) < 2:
             if re.search(r"attributable to", lab):
                 owners = "comprehensive" not in lab
             continue
         is_ = lambda p: re.search(p, lab)  # noqa: E731,B023
         own_is = lambda p: re.search(p, own)  # noqa: E731,B023
-        if own_is(r"^(total )?revenue from operations") and "gross" not in own:
+        if own_is(r"^(total )?revenue from operations?( |$)") and "gross" not in own:
             t.put("revenue", nums, page, line)
         elif own_is(r"^total revenue from operations"):
             t.put("revenue", nums, page, line)
+        elif own_is(r"^interest income"):
+            t.put("interest_income", nums, page, line)
+        elif is_(r"impairment (on|of) financial|impairment loss"):
+            t.put("provisions_credit", nums, page, line)
+        elif own_is(r"^total income"):
+            t.put("_total_income", nums, page, line)
         elif own_is(r"^other income"):
             t.put("other_income", nums, page, line)
         elif own_is(r"^total expenses?|^total expenditure"):
@@ -289,6 +495,24 @@ def _pl(rows, t: _Take, page):
 
 SECTIONS = [("nca", r"^non-? ?current assets"), ("ca", r"^current assets"), ("ncl", r"^non-? ?current liabilities"), ("cl", r"^current liabilities"),
             ("eq", r"^equity$|^equity and liabilities|^\(?1?\)?\s?equity")]
+
+
+_THIRD = re.compile(r"(0?1(st)?[ ./-]{1,3}(april|apr|0?4)[ ,./-]{1,3}(20\d\d|2\d))|(april|apr)[ .]{0,2}0?1(st)?,? ?20\d\d", re.I)
+
+
+def _two_years(rows, text):
+    """A restated balance sheet prints a third column (the opening balance sheet of the year before). Keep the two year-ends."""
+    n3 = sum(len(n) in (3, 4) for _, n, _, _ in rows)
+    n2 = sum(len(n) == 2 for _, n, _, _ in rows)
+    top = clean(text)[:2500]
+    if n3 < 8 or n3 < 2 * n2 or not (_THIRD.search(top) or len(set(re.findall(r"20[12]\d", top))) >= 3):
+        return rows
+    out = []
+    for a, n, c, d in rows:
+        if len(n) == 4 and n[0] is not None and abs(n[0]) < 100:      # note number such as 3.1, then three amounts
+            n = n[1:]
+        out.append((a, n[:2] if len(n) == 3 else [] if len(n) == 2 else n, c, d))     # two numbers in a three-column page are ambiguous: left out
+    return out
 
 
 def _bs(rows, t: _Take, page, sec):
@@ -358,6 +582,12 @@ def _bs(rows, t: _Take, page, sec):
             t.put("_inv_c" if sec == "ca" or own_is(r"^current inv") else "_inv_nc", nums, page, line, add=True)
         elif own_is(r"^other current assets"):
             t.put("other_ca", nums, page, line)
+        elif own_is(r"^loans$|^loans and advances|^loan portfolio|^loans \(") and t.out.kind == "nbfc":
+            t.put("advances", nums, page, line)
+        elif own_is(r"^(debt securities|subordinated (liabilities|debt)|deposits|borrowings \(other than)") and t.out.kind == "nbfc":
+            t.put("_fin_debt", nums, page, line, add=True)
+            if own_is(r"^deposits"):
+                t.put("deposits", nums, page, line)
         elif own_is(r"^(long-? ?term |short-? ?term |non-? ?current |current )?borrowings?"):
             t.put("current_debt" if sec == "cl" or own_is(r"^short|^current b") else "lt_debt", nums, page, line)
         elif own_is(r"^loans from banks|^deferred payment obligations"):
@@ -417,6 +647,8 @@ def _cf(rows, t: _Take, page, sec):
             t.put("gain_sale_adj", nums, page, line)
         elif sec == "o" and is_(r"^(net )?profit.{0,20}before.{0,40}tax") and not is_(r"working capital"):
             t.put("_pbt_cf", nums, page, line)
+        elif is_(r"net.{0,6}(increase|decrease|\(decrease).{0,30}cash"):
+            t.put("_net_inc", nums, page, line)
         elif is_(r"cash (and|&) cash equivalents.{0,20}(beginning|opening)|^opening"):
             t.put("_cash_open", nums, page, line)
     return sec
@@ -432,6 +664,7 @@ def parse(pages: list[str], use_pages: dict | None = None) -> Parsed:
             out.problems.append("The consolidated balance sheet, profit and loss and cash flow pages were not all found.")
         return out
     out.pages = {k: [i + 1 for i in v] for k, v in loc.items()}
+    out.basis = "consolidated" if any("consolidated" in clean(pages[i]).lower() for v in (loc["BS"], loc["PL"]) for i in v) else "standalone"
     joined = {k: "\n".join(pages[i] for i in v) for k, v in loc.items()}
     out.unit = detect_unit(joined["PL"]) or detect_unit(joined["BS"]) or detect_unit(joined["CF"]) or detect_unit(" ".join(pages[max(0, loc["BS"][0] - 2):loc["CF"][-1] + 2]))
     if not out.unit:
@@ -442,9 +675,16 @@ def parse(pages: list[str], use_pages: dict | None = None) -> Parsed:
         out.problems.append("The two year-end dates were not found.")
         return out
     t = _Take(out, UNITS[out.unit])
+    lowb, lowp = re.sub(r"\s+", " ", clean(joined["BS"]).lower()), re.sub(r"\s+", " ", clean(joined["PL"]).lower())
+    if "interest earned" in lowp and "interest expended" in lowp and "deposits" in lowb:
+        out.kind = "bank"
+        _bank(pages, loc, t, out)
+        return out
+    if "total current assets" not in lowb and re.search(r"interest income", lowp) and re.search(r"impairment (on|of) financial|net loss on|fees and commission", lowp):
+        out.kind = "nbfc"
     sec = "nca"
     for i in loc["BS"]:
-        sec = _bs(lines_of(pages[i]), t, i + 1, sec)
+        sec = _bs(_two_years(lines_of(pages[i]), pages[i]), t, i + 1, sec)
     for i in loc["PL"]:
         _pl(lines_of(pages[i]), t, i + 1)
     sec = "o"
@@ -492,6 +732,13 @@ def _finish(o: Parsed):
             setv("total_debt", i, (g("lt_debt", i) or 0) + (g("current_debt", i) or 0) + (g("_lease", i) or 0), "borrowings + lease liabilities", like)
         elif g("total_assets", i) is not None:
             setv("total_debt", i, 0.0, "no borrowings or lease line on the balance sheet", "total_assets")
+        if o.kind == "nbfc":
+            setv("total_debt", i, (g("_fin_debt", i) or 0) + (g("lt_debt", i) or 0) + (g("current_debt", i) or 0) + (g("_lease", i) or 0),
+                 "debt securities + borrowings + deposits + subordinated debt + leases", "total_assets")
+            setv("borrowings_fin", i, (g("total_debt", i) or 0) - (g("deposits", i) or 0), "debt other than deposits", "total_assets")
+            setv("investment_assets", i, g("_inv_nc", i) if g("_inv_nc", i) is not None else g("_inv_c", i), "investments", "total_assets")
+            for f in ("lt_debt", "current_debt", "st_investments", "current_liab", "current_assets"):
+                o.rows.pop((f, i), None)
         if g("_lease", i) is not None:
             setv("lease_liabilities", i, g("_lease", i), "lease liabilities", "_lease")
         # profit and loss
@@ -515,6 +762,16 @@ def _finish(o: Parsed):
             setv("sga", i, core, "total expenses - materials - depreciation - finance costs (Ind AS nature-of-expense proxy)", "total_expenses")
             if g("revenue", i) is not None:
                 setv("operating_income", i, g("revenue", i) - (g("cogs", i) or 0) - core - g("da", i), "revenue - operating expenses - depreciation", "revenue")
+        if o.kind == "nbfc":
+            if g("interest", i) is not None and g("interest_income", i) is not None:
+                setv("interest_expended", i, g("interest", i), "finance costs", "interest")
+                setv("net_interest_income", i, g("interest_income", i) - g("interest", i), "interest income - finance costs", "interest_income")
+                if g("_total_income", i) is not None:
+                    setv("non_interest_income", i, g("_total_income", i) - g("interest_income", i), "total income - interest income", "interest_income")
+                if te is not None:
+                    setv("operating_expenses_fin", i, te - g("interest", i) - (g("provisions_credit", i) or 0), "total expenses - finance costs - impairment", "total_expenses")
+            for f in ("cogs", "sga", "operating_income"):
+                o.rows.pop((f, i), None)
         if g("unusual_items", i) and None not in (g("revenue", i), te, g("pbt", i)):      # printed without a sign: use the one that bridges to profit
             base, x = g("revenue", i) + (g("other_income", i) or 0) - te, g("unusual_items", i)
             if abs(base - x - g("pbt", i)) < abs(base + x - g("pbt", i)):
@@ -557,7 +814,9 @@ def _finish(o: Parsed):
     if None not in (g("cfo"), g("cfi"), g("cff"), g("cash"), g("cash", 1)):
         move, net = g("cash") - g("cash", 1), g("cfo") + g("cfi") + g("cff")
         size = max(abs(g("cfo")), abs(g("cfi")), abs(g("cff")), 1)
-        o.checks.append({"check": f"{o.years[0]}: cash flows explain the change in cash", "ok": abs(move - net) <= 0.25 * size, "hard": True,
+        own = g("_net_inc")                 # the statement's own 'net increase in cash': overdrafts can make it differ from the balance sheet
+        tied = abs(move - net) <= 0.25 * size or (own is not None and abs(own - net) <= max(0.02 * size, 0.5))
+        o.checks.append({"check": f"{o.years[0]}: cash flows explain the change in cash", "ok": tied, "hard": True,
                          "detail": f"net flow {net:,.2f}, change in cash {move:,.2f}; small gaps are exchange rates, overdrafts or acquired cash"})
     for m in MUST:
         if (m, 0) not in o.rows:
@@ -565,7 +824,8 @@ def _finish(o: Parsed):
 
 
 PUBLIC_FIELDS = None      # set lazily from standardise.FIELDS plus the registry extras below
-EXTRA = ("employee_cost", "cwip", "goodwill", "intangibles", "lease_liabilities")
+EXTRA = ("employee_cost", "cwip", "goodwill", "intangibles", "lease_liabilities", "interest_income", "non_interest_income", "interest_expended", "net_interest_income",
+         "operating_expenses_fin", "provisions_credit", "advances", "deposits", "borrowings_fin", "investment_assets")
 
 
 def audit_opinion(pages: list[str], before: int) -> tuple[str, int] | None:
@@ -596,6 +856,45 @@ def to_long(o: Parsed, ticker: str, company: str, doc: str) -> list[dict]:
         fy = o.years[i]
         out.append({"company": company, "ticker": ticker, "fiscal_year": fy, "period_end": f"20{fy[2:]}-03-31", "field": f,
                     "value": repr(int(r["value"]) if f == "shares" else r["value"]), "unit": "count" if f == "shares" else "Rs crore",
-                    "basis": "consolidated", "accounting_standard": "Ind AS", "source_document": doc, "page": f"PDF p.{r['page']}",
+                    "basis": o.basis, "accounting_standard": "Banking Regulation Act format" if o.kind == "bank" else "Ind AS", "source_document": doc, "page": f"PDF p.{r['page']}",
                     "note": f"{r['line']}"[:300]})
     return out
+
+
+# ---------------------------------------------------------------------------
+# Sector, read from the report
+# ---------------------------------------------------------------------------
+SECTOR_WORDS = {
+    "power_utilities": r"megawatt|\bmw\b|power plant|thermal power|transmission line|\bdiscoms?\b|tariff order|generation capacity|\bcerc\b",
+    "cement": r"\bcement\b|clinker|limestone|grinding unit",
+    "pharma": r"pharmaceutical|\busfda\b|\bapis?\b|formulations|\banda\b|drug|clinical trial",
+    "it_services": r"digital transformation|software|cloud services|\bit services\b|attrition|offshore|application development|saas",
+    "automobile": r"vehicles?|automotive|\boems?\b|two-wheeler|tractors?|passenger car|auto components?",
+    "metals_mining": r"\bsteel\b|alumin(i)?um|iron ore|\bcoal\b|mining|smelter|blast furnace|\bzinc\b|copper|coking",
+    "oil_gas": r"refiner(y|ies)|crude oil|petroleum|natural gas|city gas|\blng\b|exploration and production|\bcng\b",
+    "telecom": r"telecom|spectrum|subscribers|\barpu\b|mobile towers?|\b5g\b",
+    "real_estate": r"residential projects?|real estate|square feet|\bsq\.? ?ft\b|\brera\b|launches|leasing portfolio|township",
+    "infrastructure": r"order book|\bepc\b|highways?|\bnhai\b|construction|railway projects?|metro rail|hybrid annuity",
+    "fmcg": r"consumer (goods|products)|packaged food|personal care|biscuits|\bfmcg\b|beverages|brands? portfolio|cigarettes|distribution reach|edible oil|dairy",
+    "retail_discretionary": r"stores?|store count|retail (chain|space)|e-commerce|apparel|jewellery|restaurants?|footfalls?|fashion|quick commerce|food delivery",
+    "electronics_mfg": r"printed circuit|\bpcba?\b|electronics manufacturing|\bems\b|semiconductor|wind turbine|\bodm\b",
+}
+
+
+def sector_of(texts: list[str], o: Parsed, name: str = "") -> tuple[str | None, str]:
+    """(registry sector or None, how). Banks and NBFCs from the format of the accounts; others from the words of the report."""
+    if o.kind == "bank":
+        return "banking", "its accounts are in the bank format"
+    if o.kind == "nbfc":
+        return "nbfc", "its accounts are in the NBFC format"
+    blob = re.sub(r"\s+", " ", " ".join(texts[: max(60, len(texts) // 3)])).lower()
+    n = max(len(blob), 1)
+    hits = {k: len(re.findall(v, blob)) * 1e5 / n for k, v in SECTOR_WORDS.items()}
+    nm = name.lower()
+    for k, v in SECTOR_WORDS.items():
+        if re.search(v, nm):
+            hits[k] = hits[k] * 1.5 + 25
+    top = sorted(hits.items(), key=lambda x: -x[1])
+    if top[0][1] >= 12 and top[0][1] >= 1.35 * top[1][1]:
+        return top[0][0], f"the words used in its report (strongest: {top[0][0].replace('_', ' ')})"
+    return None, "the report's words do not point to one sector"

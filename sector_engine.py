@@ -46,7 +46,8 @@ def resolve(ticker: str, info: dict, sc=None) -> dict:
         return {"id": sid, "name": R[sid]["name"], "confidence": "analyst override", "how": how, "financial": R[sid]["is_financial"]}
     if info.get("sector_id") in R:
         sid = info["sector_id"]
-        return {"id": sid, "name": R[sid]["name"], "confidence": "high", "how": "assigned from the company's main business", "financial": R[sid]["is_financial"]}
+        return {"id": sid, "name": R[sid]["name"], "confidence": "medium" if info.get("sector_how") else "high",
+                "how": info.get("sector_how") or "assigned from the company's main business", "financial": R[sid]["is_financial"]}
     sector, ind = info.get("sector"), (info.get("industry") or "").replace("—", " - ")
     who = info.get("classified_by", "Yahoo")
     sid = C.YAHOO_SECTOR_MAP.get(ind)
@@ -63,7 +64,7 @@ def resolve(ticker: str, info: dict, sc=None) -> dict:
                     "how": "balance sheet has no current assets line (bank / NBFC / insurer format)"}
     if not ind:
         return {"id": None, "name": "Not classified", "confidence": "none", "how": "no industry on Yahoo", "financial": None}
-    kind = "manufacturing" if ind in C.MANUFACTURING_INDUSTRIES else "non-financial"
+    kind = "manufacturing" if ind in C.MANUFACTURING_INDUSTRIES or info.get("makes_goods") else "non-financial"
     return {"id": None, "name": f"Other {kind}", "confidence": "low (Yahoo industry only)", "financial": False,
             "how": f"Yahoo industry: {ind}; no registry sector, so only metrics common to all non-financial sectors",
             "manufacturing": kind == "manufacturing"}
@@ -270,7 +271,7 @@ def values(sc, an: dict, sec: dict, fy: str | None = None) -> dict:
     data, src = inputs_for(sc, fy)
     years, out = an["years"], {}
     kpi = (sc.nse or {}).get("manual_other") or {}
-    filed = sc.raw.get("data_kind") in ("filed", "upload", "auto") and bool(sc.pulls_meta.get("filing"))
+    filed = sc.raw.get("data_kind") in ("filed", "found", "upload", "auto") and bool(sc.pulls_meta.get("filing"))
     skip = SKIP - {"employee_cost_ratio", "premium_growth"} if filed else SKIP      # those two are left out only because Yahoo's lines are unreliable
     for mid, m in registry()["metrics"].items():
         code = metric_code(mid, sec)

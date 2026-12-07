@@ -41,6 +41,7 @@ if "config" in sys.modules and getattr(sys, "_etm_sig", None) != _SIG:
 
 import ai_layer as AI
 import alerts as A
+import auto_filings as AF
 import cases as CS
 import config as C
 import data_fetch as D
@@ -310,12 +311,13 @@ HAVE = P.available(st.session_state.get("uploads", {}))       # companies with s
 HAVE_TXT = {}
 # The list uses short names (SBI, TCS). Show the registered name too, so either can be typed in the search box.
 LEGAL = {f"{r_['symbol']}.NS": r_["legal_name"].title() for r_ in (master.get("payload") or []) if r_.get("legal_name")}
+LEGAL_ALL = dict(LEGAL)
 LEGAL = {t_: x_ for t_, x_ in LEGAL.items() if len(NAMES.get(t_, "").split(" (")[0]) <= 6}
 LEGAL.update({"TCS.NS": "Tata Consultancy Services", "LICI.NS": "Life Insurance Corporation of India"})      # cut short in the list
 if not C.ALLOW_YAHOO:
     NAMES = {**{t_: NAMES.get(t_, U.symbol_of(t_)) for t_ in U.CASE_STUDY if t_ in HAVE},
              **{t_: NAMES.get(t_, U.symbol_of(t_)) for t_ in HAVE}, **NAMES}
-    HAVE_TXT = {t_: "  - statements available" for t_ in HAVE if not U.is_case_study(t_)}
+    HAVE_TXT = {t_: "  - statements ready" for t_ in HAVE if not U.is_case_study(t_)}
 nm = lambda t: NAMES.get(t, U.symbol_of(t))  # noqa: E731
 with st.container(key="topbar"):
     b1, b2, b3 = st.columns([5, 1.6, 1.4], vertical_alignment="bottom")
@@ -339,6 +341,9 @@ if CASE_VIEW:
     TICKERS, peer_how, nse_for = [tk] + [t for t in U.CASE_STUDY if t != tk], "validated EMS case-study peers", U.CASE_STUDY
     settings.caption("Case-study company: full models, fixed EMS peers.")
 else:
+    if (not C.ALLOW_YAHOO and C.AUTO_ON and tk not in HAVE and page not in ("Company explorer", "Historical backtesting", "Methodology", "Data sources")
+            and AF.cached(tk) is None and not (tk in AF.JOBS and AF.JOBS[tk]["done"])):
+        AF.start(tk, [nm(tk).rsplit(" (", 1)[0], LEGAL_ALL.get(tk, "")], secret("GEMINI_API_KEY"))
     nse_on = C.ALLOW_NSE and st.session_state.get(f"nse_{tk}", False)
     nse_for = [tk] if nse_on else []
     with st.spinner(f"Fetching {nm(tk)}..."):
@@ -408,6 +413,7 @@ with st.sidebar:
                  + f"<br>Real data only. Latest pull {newest}." if KIND == "auto" and C.ALLOW_YAHOO else
                  f"<div class='side-card'><b>{P.KINDS[KIND]}</b><br>"
                  + {"auto": "From US SEC filings, checked daily.", "filed": f"From annual reports, {kind_meta.get('fetched_at')}. Not live.",
+                    "found": f"From {kind_meta.get('endpoint') or 'its website'}, {kind_meta.get('fetched_at')}. Not live.",
                     "upload": "Your file. Kept for this session only.", "none": "No permitted statements for this company yet."}[KIND])
                 + "</div>"
                 f"<div class='user'><div class='av'>{''.join(w[0] for w in C.PROFILE_NAME.split())}</div><div>"
@@ -546,7 +552,7 @@ def page_sources():
     n_auto = sum(k_ == "auto" for k_ in HAVE.values())
     kpi_strip([("Companies you can search", f"{len(NAMES):,}", "names and symbols", []),
                ("With accounts in the app", f"{len(NAMES):,}" if C.ALLOW_YAHOO else f"{len(HAVE)}",
-                "fetched on demand" if C.ALLOW_YAHOO else f"{len(stored)} annual reports, {n_auto} SEC", []),
+                "fetched on demand" if C.ALLOW_YAHOO else f"others are fetched when opened", []),
                ("With automatic prices", f"{len(NAMES):,}" if C.ALLOW_YAHOO else "0", "delayed" if C.ALLOW_YAHOO else "needs an exchange licence", []),
                ("Ratios tested", f"{len(RT.IDS)}", "plus sector metrics", []),
                ("Forensic models", "8", "by sector", []),
@@ -558,6 +564,8 @@ def page_sources():
          "here": "On (backup)" if C.ALLOW_YAHOO else "On, checked daily"},
         {"source": "Company annual reports", "gives": "Statements: " + (", ".join(U.symbol_of(t_) for t_ in stored) or "none yet")
          + "; Coffee Day FY14 to FY19 (back-test)", "type": P.KINDS["filed"], "here": "On, with document and page"},
+        {"source": "Company websites", "gives": "Latest annual report of any company, found and read when you open it. Ready now: "
+         + str(sum(k_ == "found" for k_ in HAVE.values())), "type": P.KINDS["found"], "here": "On" if C.AUTO_ON and not C.ALLOW_YAHOO else "Not needed (Yahoo is on)"},
         {"source": "Your file", "gives": "Statements for any company you choose", "type": P.KINDS["upload"], "here": "On, this session only"},
         {"source": "TradingView widget", "gives": "Delayed price chart, for viewing only", "type": P.KINDS["auto"], "here": "On, under Market data"},
         {"source": "NSE filings", "gives": "Shareholding, pledge, announcements", "type": P.KINDS["auto"],
@@ -823,21 +831,43 @@ if not fy or "latest" not in an:
         st.stop()
     st.title(nm(tk))
     failed_ = {k: p_ for k, p_ in uni["companies"].get(tk, {}).items() if p_["status"] == "failed"}
-    note(f"<b>No statements for {escape(nm(tk))} yet.</b> " + escape(""
-            + (f"Yahoo has no data for this symbol ({failed_['yf_history'].get('error')})." if "yf_history" in failed_ else
-               f"The source did not answer ({failed_['filing'].get('error')}). Press Refresh data to try again." if "filing" in failed_ else
-               "No usable year was found." if C.ALLOW_YAHOO else
-               "Its accounts are not stored in the app. Upload its annual report below and the app reads it.") + " Nothing is estimated."))
+    job_ = AF.JOBS.get(tk)
+    if job_ and not job_["done"]:
+        @st.fragment(run_every=2)
+        def waiting():
+            j_ = AF.JOBS.get(tk)
+            if not j_ or j_["done"]:
+                st.session_state.pop("universe_key", None)
+                st.rerun()
+            secs = int(D.now_ist().timestamp() - j_["t0"])
+            note(f"<b>Getting {escape(nm(tk))}'s accounts.</b> Finding its latest annual report on its own website, then reading and checking it. "
+                 f"This usually takes one to three minutes, once per company. {secs} seconds so far."
+                 + "".join(f"<br><span class='small'>{'✓' if k_ < len(j_['log'][-4:]) - 1 else '…'} {escape(str(x_))}</span>" for k_, x_ in enumerate(j_["log"][-4:])))
+        waiting()
+    else:
+        hit_ = AF.cached(tk) or (job_ or {}).get("result") or {}
+        msg_ = (f"Yahoo has no data for this symbol ({failed_['yf_history'].get('error')})." if "yf_history" in failed_ else
+                f"The source did not answer ({failed_['filing'].get('error')}). Press Refresh data to try again." if "filing" in failed_ else
+                "No usable year was found." if C.ALLOW_YAHOO else
+                f"The app looked for its annual report by itself. {hit_.get('why') or 'None could be verified.'}" if hit_ else
+                "Its accounts are not in the app yet.")
+        note(f"<b>No statements for {escape(nm(tk))}.</b> {escape(msg_)} Nothing is estimated.")
+        if hit_ and not C.ALLOW_YAHOO:
+            st.button("Try again", icon=":material/refresh:", key="auto_again", on_click=AF.forget, args=(tk,))
+            if hit_.get("reports"):
+                with st.expander("What was tried"):
+                    show_df(pd.DataFrame([{"document": r_["url"], "result": r_["result"]} for r_ in hit_["reports"]]))
     if page == "Market data":
         delayed_chart(tk)
-    ready = [t_ for t_ in HAVE if t_ != tk]
+    ready = [t_ for t_ in HAVE if t_ != tk][:8]
     if ready:
         st.markdown("##### Open a company that is ready")
         cols_ = st.columns(min(4, len(ready)))
         for i_, t_ in enumerate(ready):
             cols_[i_ % len(cols_)].button(nm(t_), key=f"open_{t_}", width="stretch", on_click=open_company, args=(t_,))
-    st.markdown("##### Or add this company yourself")
-    upload_box()
+    if not (job_ and not job_["done"]):
+        st.markdown("##### Or add this company yourself")
+        upload_box()
     st.stop()
 
 V = SC.view_year(sc, an, fy)
@@ -867,7 +897,7 @@ def pill(text, tone):
 
 
 MC_LABEL = f"Market cap at {mkt['valued_at']}: " if mkt.get("valued_at") else "Market cap "
-data_pill = pill({"auto": "↻ ", "filed": "▤ ", "upload": "↑ "}.get(KIND, "") + P.KINDS[KIND], "muted")
+data_pill = pill({"auto": "↻ ", "found": "↻ ", "filed": "▤ ", "upload": "↑ "}.get(KIND, "") + P.KINDS[KIND], "muted")
 tone_ = "muted" if sc.scope else {"Add": "green", "Exi": "red"}.get(dec["action"][:3], "amber")
 trust = (pill(f"◐ Experimental earnings quality {QA['score']:.0f}", "muted") if QA and QA["score"] is not None else
          pill("○ Not rated: sector analysis", "muted")) if sc.scope else pill(
@@ -883,8 +913,10 @@ st.markdown(
        "<div class='small' style='text-align:right'>" + (f"Valued at {mkt['valued_at']}, not today." if mkt.get("valued_at") else "No share price loaded.")
        + "<br>Add a newer price under Data sources.</div>")
     + "</div>", unsafe_allow_html=True)
-if page == "Overview" and KIND in ("filed", "upload"):
-    st.caption({"filed": f"Historical data: company annual reports, {kind_meta.get('fetched_at')}. It does not update by itself. Every figure's "
+if page == "Overview" and KIND in ("filed", "found", "upload"):
+    st.caption({"found": f"Read automatically from the annual report on {kind_meta.get('endpoint') or 'the company website'}, {kind_meta.get('fetched_at')}. It passed the accounting "
+                         "checks but no person has reviewed it. Every figure's document and page are in the Export centre.",
+                "filed": f"Historical data: company annual reports, {kind_meta.get('fetched_at')}. It does not update by itself. Every figure's "
                          "document and page are in the Export centre.",
                 "upload": "Figures come from the file you uploaded. They have not been checked."}[KIND])
 if sc.scope and page in ("Overview", "Forensic analysis"):
@@ -996,7 +1028,7 @@ if page == "Overview":
     g_items = []
     g_items.append(("1 · What am I looking at?",
                     f"<b>{tk.split('.')[0]}</b>, {fy}, " + (f"vs {len(TICKERS) - 1} {'EMS' if CASE_VIEW else 'industry'} peer{'s' if len(TICKERS) > 2 else ''}" if len(TICKERS) > 1 else "no peer loaded") + "<br>"
-                    + (chip({"auto": "data fresh", "filed": "historical filings", "upload": "your upload"}.get(KIND, "data"),
+                    + (chip({"auto": "data fresh", "found": "annual report", "filed": "historical filings", "upload": "your upload"}.get(KIND, "data"),
                             K["green"] if KIND == "auto" else K["muted"]) if not fresh_bad else chip(f"{len(fresh_bad)} source(s) stale/failed", K["amber"]))
                     + ("" if sc.scope else f" <span class='small'>coverage {ets_d['coverage']:.0%}</span>")))
     perf = []
