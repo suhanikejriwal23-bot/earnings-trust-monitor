@@ -742,7 +742,7 @@ def from_long(df: pd.DataFrame, name: str, label: str, price_pull: dict | None =
         fy, fld, raw = r["fiscal_year"], r["field"].strip(), r["value"].strip()
         end = pd.Timestamp(r["period_end"]) if r["period_end"] else pd.Timestamp(f"20{fy[2:]}-03-31")
         sc.fy_end[fy] = end
-        src = f"{label}: {r['source_document']} p.{r['page']} ({r['basis']}, {r['accounting_standard']})"
+        src = f"{label}: {r['source_document']} {'' if str(r['page']).startswith(('PDF', 'XBRL', '-')) else 'p.'}{r['page']} ({r['basis']}, {r['accounting_standard']})"
         if fld in FIELDS:
             sc.values.at[fld, fy] = _num(raw)
             sc.prov[(fld, fy)] = src

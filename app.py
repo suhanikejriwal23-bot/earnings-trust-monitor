@@ -822,7 +822,7 @@ if not fy or "latest" not in an:
             + (f"Yahoo has no data for this symbol ({failed_['yf_history'].get('error')})." if "yf_history" in failed_ else
                f"The source did not answer ({failed_['filing'].get('error')}). Press Refresh data to try again." if "filing" in failed_ else
                "No usable year was found." if C.ALLOW_YAHOO else
-               "Its automatic source needs permission we do not have on this server.") + " Nothing is estimated."))
+               "Its accounts are not stored in the app. Upload its annual report below and the app reads it.") + " Nothing is estimated."))
     if page == "Market data":
         delayed_chart(tk)
     ready = [t_ for t_ in HAVE if t_ != tk]
@@ -978,7 +978,8 @@ if page == "Overview":
             else:
                 cells.append((l_, fmt(res.get(mid_)), delta_html(mid_, hi_), [an["years"][y][mid_].value for y in asc if mid_ in an["years"][y]]))
         if ratio["pe"]["status"] == RT.OK:
-            cells.append(("P/E", ratio["pe"]["show"], f"Cash-Verified {ratio['cv_pe']['show']}" + (f" · at {mkt['valued_at']}" if mkt.get("valued_at") else ""), []))
+            cells.append(("P/E", ratio["pe"]["show"], " · ".join(([f"Cash-Verified {ratio['cv_pe']['show'] if ratio['cv_pe']['status'] == RT.OK else 'n.m.'}"] if ratio["cv_pe"]["status"] in (RT.OK, RT.NM) else [])
+                                                           + ([f"at {mkt['valued_at']}"] if mkt.get("valued_at") else [])), []))
         elif ratio["pe"]["status"] == RT.NM:
             cells.append(("P/E", "n.m.", "loss-making", []))
         else:
@@ -989,7 +990,7 @@ if page == "Overview":
     fresh_bad = [w for w in D.stale_warnings(uni) if w.split()[1] == tk or w.split()[1] == "-"]
     g_items = []
     g_items.append(("1 · What am I looking at?",
-                    f"<b>{tk.split('.')[0]}</b>, {fy}, vs {len(TICKERS) - 1} {'EMS' if CASE_VIEW else 'industry'} peers<br>"
+                    f"<b>{tk.split('.')[0]}</b>, {fy}, " + (f"vs {len(TICKERS) - 1} {'EMS' if CASE_VIEW else 'industry'} peer{'s' if len(TICKERS) > 2 else ''}" if len(TICKERS) > 1 else "no peer loaded") + "<br>"
                     + (chip({"auto": "data fresh", "filed": "historical filings", "upload": "your upload"}.get(KIND, "data"),
                             K["green"] if KIND == "auto" else K["muted"]) if not fresh_bad else chip(f"{len(fresh_bad)} source(s) stale/failed", K["amber"]))
                     + ("" if sc.scope else f" <span class='small'>coverage {ets_d['coverage']:.0%}</span>")))

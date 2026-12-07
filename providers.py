@@ -191,7 +191,7 @@ def sec_filing(ticker: str, refresh: bool = False) -> dict | None:
         if df.empty:
             raise D.EmptyData("no annual 20-F figures")
         return df
-    rec = D._run(f"{ticker}__filing", ticker, "US SEC EDGAR (Form 20-F XBRL)", url, _get, refresh, ttl_hours=C.SEC_TTL_HOURS)
+    rec = D._run(f"{ticker}__filing_v2", ticker, "US SEC EDGAR (Form 20-F XBRL)", url, _get, refresh, ttl_hours=C.SEC_TTL_HOURS)
     rec["kind"] = "auto"
     return rec
 

@@ -463,6 +463,9 @@ def _finish(o: Parsed):
 
     for i in (0, 1):
         # balance sheet
+        ta, tel = g("total_assets", i), g("_tel", i)
+        if ta and tel and ta * 1.0005 < tel < ta * 1.2:      # a first 'total assets' line printed before regulatory or held-for-sale balances
+            o.rows[("total_assets", i)] = {**o.rows[("_tel", i)], "line": "total equity and liabilities (the balance sheet total)"}
         for f in ("current_assets", "current_liab", "_nca", "_ncl", "total_equity_gross"):
             if g(f, i) is None and g(f + "_bare", i) is not None:
                 o.rows[(f, i)] = o.rows[(f + "_bare", i)]

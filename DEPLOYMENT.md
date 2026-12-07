@@ -10,8 +10,8 @@ The app no longer stops when Yahoo is off. Each company uses the first source th
 |---|---|---|---|---|
 | 1 | Yahoo Finance (yfinance) | Any NSE company, statements and delayed prices | Automatic | **Off** until the owner sets `ETM_YAHOO = "1"` |
 | 2 | The visitor's own file | Any company | Uploaded, this session only, never saved | On |
-| 3 | US SEC EDGAR (Form 20-F) | Infosys, Wipro, Dr. Reddy's, HDFC Bank | Automatic, checked daily | On |
-| 4 | Stored annual-report figures (`company_filings/`) | Kaynes, Dixon, Syrma, Amber (FY23 to FY26), Avalon (FY24 to FY26) | Historical | On |
+| 3 | Stored annual-report figures (`company_filings/`) | 29 companies, to March 2026 | Historical | On |
+| 4 | US SEC EDGAR (Form 20-F) | Infosys and Dr. Reddy's; also fills gaps for Wipro | Automatic, checked daily | On |
 | 5 | None | Every other company | Shown as unavailable. Nothing is estimated | - |
 
 An upload replaces any other source for that visitor. Every screen carries a label: Automatically updated, Historical, Uploaded by you, or Unavailable.
@@ -33,8 +33,8 @@ An upload replaces any other source for that visitor. Every screen carries a lab
 | Upstox instruments file | Company names and symbols only. Terms not reviewed in full |
 | Google Gemini free tier | Google may use free-tier prompts to improve its products. Only company data and the question are sent |
 
-**No free source was found that clearly permits showing statements or prices for all NSE companies on a public site.** Free tiers found in the search (EODHD, Tapetide
-and others) were too small or did not state display rights, so none was added.
+**No free source was found that permits showing statements or prices for all NSE companies on a public site.** BharatStock, DalalOS, Tapetide, FinancialReports, Upstox and AMFI
+were checked against their own terms and rejected: see docs/IMPLEMENTATION_REPORT.md.
 
 ## What differs online
 
@@ -78,7 +78,9 @@ To switch the AI on, add this under **Settings > Secrets**: `GEMINI_API_KEY = "y
 ## Known limits on the free server
 
 - If Yahoo is switched on later, it may block cloud servers. The app then falls back to sources 3 and 4.
-- The SEC's data service had not loaded the FY26 Form 20-F figures on 7 December 2026, so those four companies show FY25.
+- AI requests are limited to 15 per visitor session and 120 a day for the whole app (`config.py`).
+- Reading an uploaded annual report takes 5 to 60 seconds. The limit is 60 MB.
+- The SEC's data service had not loaded the FY26 Form 20-F figures on 7 December 2026, so Infosys and Dr. Reddy's show FY25.
 - Files the app writes (cache, Excel, logs) are lost when the app restarts. That is expected.
 - The app sleeps after a spell without visitors. Open it a few minutes before a demonstration.
 - The keep-awake job in `.github/workflows` is switched off. It cannot open a private app.

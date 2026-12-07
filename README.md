@@ -226,7 +226,7 @@ Paste `qa_report.txt` back. Also do the manual offline test:
 
 ## 9. Deploy (free)
 
-See **[DEPLOYMENT.md](DEPLOYMENT.md)**. Online, Yahoo and NSE are off; the app uses SEC filings, stored annual-report figures and uploads.
+See **[DEPLOYMENT.md](DEPLOYMENT.md)**. Online, Yahoo and NSE are off; the app uses SEC filings, stored annual-report figures and uploads. What was fixed and tested: [docs/IMPLEMENTATION_REPORT.md](docs/IMPLEMENTATION_REPORT.md) and [WEBSITE_FIX_TRACKER.md](WEBSITE_FIX_TRACKER.md).
 
 ## 10. What to send for the report (Stage 7)
 

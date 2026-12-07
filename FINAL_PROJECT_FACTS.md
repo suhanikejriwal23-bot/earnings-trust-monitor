@@ -169,7 +169,7 @@ Historical backtesting, AI analyst, Export centre, Methodology, Data sources (up
 
 ## 10. Limitations
 
-1. **About 24 of 2,649 companies were opened in testing.** Do not claim that all were tested.
+1. **About 45 of 2,649 companies were opened in testing**, 37 of them in online mode. Do not claim that all were tested.
 2. Yahoo gives four to five years. Some figures conflict with each other: the app warns on HDFC Bank (P/B 1.63x against Yahoo's own 2.18x), LIC, Nestlé and IndiGo.
 3. Prices are delayed. Infosys is reported in US dollars by Yahoo and translated to rupees.
 4. Bank, NBFC and insurance analysis is thin: no asset-quality or capital data.
@@ -177,29 +177,30 @@ Historical backtesting, AI analyst, Export centre, Methodology, Data sources (up
 6. K2 and K4 were refined after the first live run. Band cut-offs marked OURS are design choices.
 7. The course's cash-flow accrual example and formula differ in sign; the formula's sign is used. Ohlson is sensitive to units.
 8. Missing: Kaynes DSCR principal FY24–FY26, Kaynes FY23 dividends, CCD FY14 audit opinion.
-9. SME stocks are left out. Online, only nine companies have statements without an upload (section 11).
+9. SME stocks are left out. Online, 31 companies have statements without an upload (section 11).
 
 ## 11. The online version (7 December 2026)
 
-- **It works without Yahoo.** Sources in order: Yahoo (off online until permission), the visitor's upload, US SEC EDGAR, stored annual-report figures, or "unavailable".
-- **Companies with statements online: nine.** Kaynes, Dixon, Syrma, Amber, Avalon (annual reports) and Infosys, Wipro, Dr. Reddy's, HDFC Bank (SEC, FY25).
-  All 2,649 can be searched; any other company needs an upload.
-- **839 stored entries from 11 annual reports.** All 1,108 numbers behind them were found on the cited PDF page, and every balance sheet balances.
-- **An independent check on Yahoo.** The annual reports give the same knock-outs as Yahoo for Kaynes, Dixon, Syrma and Avalon. Kaynes: Sloan 16.7%, debtor days 154,
-  M-score -0.70 and Altman Z 7.88 from both sources.
-- **New finding, from the annual report:** Amber's FY26 consolidated audit opinion is **qualified** (one subsidiary and one step-down joint venture not audited; PDF p. 424).
-  That is knock-out K3, so Amber is Exit on three knock-outs. The local NSE scan did not show it as K3.
-- **New finding:** Dixon's FY26 audit report has an **emphasis of matter** on ₹1,110 crore of PLI incentive income awaiting approval (PDF p. 336). The opinion itself is unmodified.
-- **Online scores differ from section 2:** Kaynes 25 Exit, **Dixon 67 Hold (73 Add in section 2)**, Syrma 57 Hold, Amber 46 Exit, Avalon 51 Exit. Reasons are in DEPLOYMENT.md.
-  Say which version you are quoting.
-- **Still unresolved:** permission to show Yahoo data online. NSE is always off online.
+Full detail: docs/IMPLEMENTATION_REPORT.md.
+
+- **31 companies have accounts online**: 29 from annual reports and 2 from SEC filings (Infosys, Dr. Reddy's). 2,649 can be searched. Any other company: upload its annual report PDF.
+- **3,416 stored figures from 44 reports**, each with document and page. A parser reads them by rule and rejects a report that fails its accounting tests.
+- **No automatic prices online.** Public display of exchange prices needs a licence. A visitor can add a dated price.
+- **37 companies tested in online mode, 0 with errors**; 31 have accounts.
+- **Annual reports confirm Yahoo** on the case study: Kaynes' Sloan 16.7%, debtor days 154, M-score -0.70 and Altman Z 7.88 come out the same from both.
+- **Finding from the annual report:** Amber's FY26 consolidated audit opinion is **qualified** (one subsidiary and one step-down joint venture not audited; PDF p. 424). That is knock-out K3,
+  so Amber is Exit on three knock-outs. The local NSE scan did not show it as K3.
+- **Finding:** Dixon's FY26 audit report has an **emphasis of matter** on ₹1,110 crore of PLI incentive income awaiting approval (PDF p. 336). The opinion itself is unmodified.
+- **Online scores differ from section 2:** Kaynes 25 Exit, **Dixon 67 Hold (73 Add in section 2)**, Syrma 57 Hold, Amber 46 Exit, Avalon 51 Exit. Reasons are in DEPLOYMENT.md. Say which version you are quoting.
+- **Experimental quality score** for other non-financial sectors. Not validated: rank correlation with next-year CFO/PAT is +0.33 on 31 company-years. Never present it as the Earnings Trust Score.
+- **Banks:** for example HDFC Bank FY26 gross NPA 1.15%, NIM 3.34%, CRAR 19.71%, CASA 34.1% (standalone, from its annual report).
 
 ## 12. Wording to avoid
 
 | Do not say | Say |
 |---|---|
 | "Real-time prices" | "Delayed prices, refreshed every 15 minutes" |
-| "Covers all NSE companies" | "2,649 main-board companies searchable; about 24 opened in testing" |
+| "Covers all NSE companies" | "2,649 companies searchable; 31 with accounts in the online version" |
 | "Kaynes is committing fraud" | "Kaynes shows signals that need verification" |
 | "ETS works for every sector" | "ETS is validated for EMS; other sectors get sector analysis" |
 | "174 metrics and 13 models implemented" | "47 metrics and 8 models in use, chosen from a 174-metric, 13-model registry" |
