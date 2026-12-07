@@ -24,3 +24,4 @@ Updated 7 December 2026. P1 = visitors were blocked or misled, P2 = important, P
 | 18 | P2 | Accounts for HUL, Nestlé, NTPC, L&T, M&M, LIC | Sites block downloads or files unreadable | **Open.** Upload the report |
 | 19 | P2 | Pledge and shareholding online | NSE prohibits automated collection | **Open** |
 | 20 | P3 | Phone layout | Not tested on a phone | **Open** |
+| 21 | P1 | Searching "State Bank" or "Tata Consultancy" found nothing | The list holds short names (SBI, TCS) | **Fixed.** Full names are searchable too |

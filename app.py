@@ -17,6 +17,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import re
 import sys
 from datetime import timedelta
 from html import escape
@@ -307,6 +308,10 @@ for t_, m_ in C.SEC_FILERS.items():
     NAMES.setdefault(t_, f"{m_['name']} ({U.symbol_of(t_)})")
 HAVE = P.available(st.session_state.get("uploads", {}))       # companies with statements that do not need Yahoo
 HAVE_TXT = {}
+# The list uses short names (SBI, TCS). Show the registered name too, so either can be typed in the search box.
+LEGAL = {f"{r_['symbol']}.NS": r_["legal_name"].title() for r_ in (master.get("payload") or []) if r_.get("legal_name")}
+LEGAL = {t_: x_ for t_, x_ in LEGAL.items() if len(NAMES.get(t_, "").split(" (")[0]) <= 6}
+LEGAL.update({"TCS.NS": "Tata Consultancy Services", "LICI.NS": "Life Insurance Corporation of India"})      # cut short in the list
 if not C.ALLOW_YAHOO:
     NAMES = {**{t_: NAMES.get(t_, U.symbol_of(t_)) for t_ in U.CASE_STUDY if t_ in HAVE},
              **{t_: NAMES.get(t_, U.symbol_of(t_)) for t_ in HAVE}, **NAMES}
@@ -317,7 +322,7 @@ with st.container(key="topbar"):
 with b1:
     # The case study comes first; every other NSE company follows. Type to search.
     picked = st.selectbox(f"Search {len(NAMES):,} NSE companies by name or symbol", list(NAMES), index=0, key="company",
-                          format_func=lambda t: nm(t) + ("  - case study" if U.is_case_study(t) else "") + HAVE_TXT.get(t, ""),
+                          format_func=lambda t: nm(t) + (f"  · {LEGAL[t]}" if LEGAL.get(t) else "") + ("  - case study" if U.is_case_study(t) else "") + HAVE_TXT.get(t, ""),
                           accept_new_options=not master["payload"])   # free typing only if the list failed to load
 settings = b2.popover("Year and peers", icon=":material/settings:", width="stretch")
 refresh = b3.button("Refresh data", icon=":material/refresh:", type="primary", width="stretch",
