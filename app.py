@@ -18,6 +18,7 @@ import io
 import json
 import math
 from datetime import timedelta
+from html import escape
 from urllib.parse import quote
 
 import numpy as np
@@ -676,11 +677,11 @@ if not fy or "latest" not in an:
         st.stop()
     st.title(nm(tk))
     failed_ = {k: p_ for k, p_ in uni["companies"].get(tk, {}).items() if p_["status"] == "failed"}
-    st.info(f"**No statements for {nm(tk)} yet.** "
+    note(f"<b>No statements for {escape(nm(tk))} yet.</b> " + escape(""
             + (f"Yahoo has no data for this symbol ({failed_['yf_history'].get('error')})." if "yf_history" in failed_ else
                f"The source did not answer ({failed_['filing'].get('error')}). Press Refresh data to try again." if "filing" in failed_ else
                "No usable year was found." if C.ALLOW_YAHOO else
-               "Its automatic source needs permission we do not have on this server.") + " Nothing is estimated.")
+               "Its automatic source needs permission we do not have on this server.") + " Nothing is estimated."))
     if page == "Market data":
         delayed_chart(tk)
     ready = [t_ for t_ in HAVE if t_ != tk]
@@ -979,8 +980,8 @@ if page == "Company explorer":
 if page == "Market data":
     m1, m2 = st.columns([2, 1], gap="medium")
     with m1, st.container(key="card_px"):
-        rng = st.segmented_control("Range", ["6M", "1Y", "3Y", "5Y"], default="1Y", key="px_rng", label_visibility="collapsed") or "1Y"
         if ph_ is not None and not ph_.empty:
+            rng = st.segmented_control("Range", ["6M", "1Y", "3Y", "5Y"], default="1Y", key="px_rng", label_visibility="collapsed") or "1Y"
             ma = ph_["Close"].rolling(50).mean()
             back = {"6M": {"months": 6}, "1Y": {"years": 1}, "3Y": {"years": 3}, "5Y": {"years": 5}}[rng]
             pv = ph_.loc[ph_.index > ph_.index[-1] - pd.DateOffset(**back)]

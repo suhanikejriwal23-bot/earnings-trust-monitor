@@ -147,7 +147,7 @@ down 50%. Caveat: the tool also said Exit on Dixon and Avalon that day, and Yaho
 ## 8. Dashboard pages
 
 Overview (answers the brief's five questions), Company explorer, Market data, Financial analysis, Forensic analysis, Peer comparison, Scenario analysis,
-Historical backtesting, AI analyst, Export centre, Methodology.
+Historical backtesting, AI analyst, Export centre, Methodology, Data sources (uploads, prices, what is on or off).
 
 - **Peers:** EMS five are fixed. Others get the four nearest by market cap in the same Yahoo industry; the user can change them.
 - **Scenario example:** raising Dixon's debtor days from 49 to 140 takes ETS from 73 to 43 and the action from Add to Exit.
@@ -164,6 +164,8 @@ Historical backtesting, AI analyst, Export centre, Methodology.
 | All 11 pages on 14 companies | No errors |
 | Excel formulas recalculated in Excel | Case study 773 match, Sun Pharma 592 match, 0 mismatches |
 | Search and company switching in a real browser | Works |
+| Online mode: 12 pages on 10 companies, clean copy, no Yahoo or NSE | 120 of 120 loads, no errors |
+| Stored annual-report numbers against their PDF page | 1,108 of 1,108 found |
 
 ## 10. Limitations
 
@@ -175,13 +177,22 @@ Historical backtesting, AI analyst, Export centre, Methodology.
 6. K2 and K4 were refined after the first live run. Band cut-offs marked OURS are design choices.
 7. The course's cash-flow accrual example and formula differ in sign; the formula's sign is used. Ohlson is sensitive to units.
 8. Missing: Kaynes DSCR principal FY24–FY26, Kaynes FY23 dividends, CCD FY14 audit opinion.
-9. SME stocks are left out. Streamlit Cloud has not been tested.
+9. SME stocks are left out. Online, only nine companies have statements without an upload (section 11).
 
-## 11. Deployment blockers (unresolved)
+## 11. The online version (7 December 2026)
 
-- **NSE:** Terms of Use prohibit automated data collection. Public mode switches NSE off. The EMS scores then lose the governance pillar and **will differ from this file**.
-- **Yahoo (yfinance):** the library says the data is for personal use. The whole app depends on it. Ask the faculty before sharing a public link.
-- Public mode turns on by itself on Streamlit Cloud: NSE is off, and Yahoo is off until the owner sets `ETM_YAHOO = "1"`. With NSE off, **Dixon reads 69 (Hold), not 73 (Add)**; Kaynes 30, Syrma 59, Amber 49, Avalon 56. Details: DEPLOYMENT.md.
+- **It works without Yahoo.** Sources in order: Yahoo (off online until permission), the visitor's upload, US SEC EDGAR, stored annual-report figures, or "unavailable".
+- **Companies with statements online: nine.** Kaynes, Dixon, Syrma, Amber, Avalon (annual reports) and Infosys, Wipro, Dr. Reddy's, HDFC Bank (SEC, FY25).
+  All 2,649 can be searched; any other company needs an upload.
+- **839 stored entries from 11 annual reports.** All 1,108 numbers behind them were found on the cited PDF page, and every balance sheet balances.
+- **An independent check on Yahoo.** The annual reports give the same knock-outs as Yahoo for Kaynes, Dixon, Syrma and Avalon. Kaynes: Sloan 16.7%, debtor days 154,
+  M-score -0.70 and Altman Z 7.88 from both sources.
+- **New finding, from the annual report:** Amber's FY26 consolidated audit opinion is **qualified** (one subsidiary and one step-down joint venture not audited; PDF p. 424).
+  That is knock-out K3, so Amber is Exit on three knock-outs. The local NSE scan did not show it as K3.
+- **New finding:** Dixon's FY26 audit report has an **emphasis of matter** on ₹1,110 crore of PLI incentive income awaiting approval (PDF p. 336). The opinion itself is unmodified.
+- **Online scores differ from section 2:** Kaynes 25 Exit, **Dixon 67 Hold (73 Add in section 2)**, Syrma 57 Hold, Amber 46 Exit, Avalon 51 Exit. Reasons are in DEPLOYMENT.md.
+  Say which version you are quoting.
+- **Still unresolved:** permission to show Yahoo data online. NSE is always off online.
 
 ## 12. Wording to avoid
 

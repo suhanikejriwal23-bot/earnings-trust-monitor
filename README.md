@@ -226,7 +226,7 @@ Paste `qa_report.txt` back. Also do the manual offline test:
 
 ## 9. Deploy (free)
 
-See **[DEPLOYMENT.md](DEPLOYMENT.md)**. Data permissions for Yahoo and NSE are not resolved, so a public link is blocked. Use a private repository.
+See **[DEPLOYMENT.md](DEPLOYMENT.md)**. Online, Yahoo and NSE are off; the app uses SEC filings, stored annual-report figures and uploads.
 
 ## 10. What to send for the report (Stage 7)
 
